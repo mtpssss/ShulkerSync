@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # ShulkerSync
 
 > **Private Repository** — Internal Minecraft Server Manager with Git Synchronization
@@ -463,3 +464,54 @@ export const myCommand = (arg: string) =>
 ---
 
 *Last updated: 2024*
+=======
+# Частный сервер NPS через Radmin VPN
+
+В этом проекте находится серверный backend NPS и небольшой Python-интерфейс для его запуска и проверки. Исходники NPS: [Next-Private-Server](https://github.com/Next-Private-Server/Next-Private-Server).
+
+## Запуск backend на компьютере-хосте
+
+Требуется Python 3.10 или новее. В PowerShell:
+
+```powershell
+cd .
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r .\npsmain\py\requirements.txt
+.\.venv\Scripts\python.exe .\npsmain\py\nps_launcher.py
+```
+
+В окне лаунчера:
+
+1. Нажмите **«Использовать Radmin IP этого ПК»**.
+2. Запустите backend.
+3. Разрешите входящие TCP-подключения к портам `5050` и `8282` в Windows Firewall для интерфейса Radmin VPN.
+4. В блоке **«Игровой клиент Steam»** выберите `MySingingMonsters.exe` из библиотеки Steam и нажмите **«Запустить игру через Steam»**.
+5. Не публикуйте порты сервера в открытый Интернет.
+
+Backend по умолчанию слушает все сетевые интерфейсы (`0.0.0.0`) и обнаруживает адрес Radmin вида `26.x.x.x`. Если Radmin-интерфейс не найден, лаунчер покажет предупреждение.
+Если `nps_server.properties` не задан, backend формирует `/nps_server_config` из текущих `server_ip` и HTTP-порта. Проверка сервера также сверяет этот адрес.
+
+## Проверка с компьютера друга
+
+Оба компьютера должны быть подключены к одной сети Radmin VPN. Друг запускает лаунчер, вводит **Radmin IPv4 компьютера-хоста** (`26.x.x.x`) и нажимает **«Проверить сервер»**. Проверка обращается к `/pregame_setup.php` и проверяет WebSocket-порт.
+
+Лаунчер может скопировать HTTP- и WebSocket-адреса для передачи игрокам. Успешная проверка backend не означает, что игровой клиент уже подключён к нему.
+
+## Ограничения игрового клиента
+
+Python launcher может передать Steam запрос на запуск лицензированной игры после выбора её EXE и проверки Steam manifest. Он не запускает и не изменяет оригинальный NPS Launcher или его конфигурацию и сам по себе не настраивает игровой клиент для подключения к частному backend. Исходники NPS в `npsmain` содержат серверный backend, но не desktop launcher UI или игровой клиент.
+
+NPS использует HTTP-порт `5050` и HTTP/WebSocket-порт `8282` по умолчанию. Поле `game_port` в конфигурации само по себе не означает, что backend открывает отдельный TCP listener на этом порту.
+
+## Discord и Node companion
+
+`npm start` запускает отдельный Node.js companion-сервис (по умолчанию порт `28080`) и Discord-панель. Команды бота: `!msm_menu`, `!msm_stats` и `!msm_help`; интерактивная панель отправляется в канал из `discord.menuChannelId`.
+
+Чтобы команды с префиксом `!` читались, включите **Message Content Intent** для бота в Discord Developer Portal. Боту нужны права просмотра канала, отправки сообщений и встраивания ссылок/embeds.
+
+Важно: Node Socket.IO-мультиплеер и его `data/players.json` пока не подключены к Python backend NPS и игровым сохранениям. Панель не должна считаться инструментом управления профилями NPS. Сам NPS backend сейчас маршрутизирует игровые команды через общий `active_username`, установленный при запуске; полноценная работа нескольких игровых аккаунтов требует сначала привязать проверенную идентичность к каждому WebSocket-соединению. Поэтому не используйте порт `28080` в конфигурации игрового NPS-клиента и не считайте Node Socket.IO функцией внутриигрового мультиплеера.
+
+## Лицензия
+
+Сохраните [лицензию NPS](./npsmain/LICENSE.md) и видимую атрибуцию NPS. Соблюдайте условия лицензии оригинального проекта.
+>>>>>>> 0fdad44 (лод)
