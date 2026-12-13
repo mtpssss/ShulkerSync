@@ -1,0 +1,241 @@
+/* Component-specific styles */
+
+/* Server Card */
+.server-card {
+  @apply bg-gray-800/50 border border-gray-700 rounded-xl overflow-hidden transition-all duration-300 hover:border-gray-600;
+}
+
+.server-card-header {
+  @apply p-4 flex items-center gap-4 cursor-pointer;
+}
+
+.server-card-expanded {
+  @apply border-t border-gray-700 p-4 space-y-4 animate-slide-down;
+}
+
+/* Stats Grid */
+.stat-card {
+  @apply bg-gray-900/50 rounded-lg p-3;
+}
+
+.stat-label {
+  @apply text-gray-400 text-sm;
+}
+
+.stat-value {
+  @apply font-mono text-white;
+}
+
+/* Buttons */
+.btn-action {
+  @apply flex-1 min-w-[120px] py-2 px-4 rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2;
+}
+
+.btn-start {
+  @apply bg-green-600 hover:bg-green-500 text-white;
+}
+
+.btn-stop {
+  @apply bg-red-600 hover:bg-red-500 text-white;
+}
+
+.btn-restart {
+  @apply bg-yellow-600 hover:bg-yellow-500 text-white;
+}
+
+.btn-sync {
+  @apply px-3 py-1 text-xs bg-gray-700 hover:bg-gray-600 text-white rounded-lg transition disabled:opacity-50 flex items-center gap-1;
+}
+
+/* Form Styles */
+.form-group {
+  @apply space-y-1;
+}
+
+.form-label {
+  @apply block text-sm text-gray-400 mb-1;
+}
+
+.form-input {
+  @apply w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-white focus:border-green-400 focus:outline-none focus:ring-1 focus:ring-green-400;
+}
+
+.form-select {
+  @apply w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-white focus:border-green-400 focus:outline-none focus:ring-1 focus:ring-green-400;
+}
+
+.form-textarea {
+  @apply w-full bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-white focus:border-green-400 focus:outline-none focus:ring-1 focus:ring-green-400 font-mono text-sm;
+}
+
+.form-checkbox {
+  @apply w-4 h-4 accent-green-500 rounded border-gray-700 bg-gray-900;
+}
+
+/* Modal */
+.modal-overlay {
+  @apply fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50 animate-fade-in;
+}
+
+.modal-content {
+  @apply bg-gray-800 border border-gray-700 rounded-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto animate-slide-up;
+}
+
+.modal-header {
+  @apply p-6 border-b border-gray-700 flex items-center justify-between;
+}
+
+.modal-body {
+  @apply p-6 space-y-6;
+}
+
+.modal-footer {
+  @apply flex justify-end gap-3 border-t border-gray-700 pt-6;
+}
+
+/* Console */
+.console-panel {
+  @apply flex flex-col h-full bg-gray-900/50 rounded-xl border border-gray-700 overflow-hidden;
+}
+
+.console-header {
+  @apply p-3 border-b border-gray-700 flex items-center gap-2 bg-gray-900/50;
+}
+
+.console-output {
+  @apply flex-1 overflow-y-auto p-4 font-mono text-sm text-gray-300 space-y-1;
+}
+
+.console-input-area {
+  @apply p-3 border-t border-gray-700 bg-gray-900/50 flex items-center gap-2;
+}
+
+.console-prompt {
+  @apply text-green-400 font-mono;
+}
+
+.console-input {
+  @apply flex-1 bg-transparent border-none text-white font-mono text-sm focus:outline-none;
+}
+
+/* Logs */
+.logs-panel {
+  @apply h-full bg-gray-900/50 rounded-xl border border-gray-700 flex flex-col overflow-hidden;
+}
+
+.logs-header {
+  @apply p-3 border-b border-gray-700 bg-gray-900/50 flex items-center justify-between;
+}
+
+.logs-content {
+  @apply flex-1 overflow-y-auto p-4 font-mono text-sm space-y-1;
+}
+
+.log-entry {
+  @apply flex items-start gap-2;
+}
+
+.log-timestamp {
+  @apply text-gray-500 shrink-0 font-mono;
+}
+
+.log-message {
+  @apply break-all;
+}
+
+/* Sync Panel */
+.sync-panel {
+  @apply h-full bg-gray-900/50 rounded-xl border border-gray-700 p-6 space-y-6;
+}
+
+.sync-status-card {
+  @apply bg-gray-900/50 rounded-lg p-4 border border-gray-700;
+}
+
+.sync-action-btn {
+  @apply py-4 px-6 bg-gray-800 border border-gray-700 hover:border-green-500 hover:bg-gray-700 rounded-xl transition flex flex-col items-center gap-2 disabled:opacity-50;
+}
+
+.sync-info-list {
+  @apply text-sm text-gray-500 space-y-2;
+}
+
+.sync-info-item {
+  @apply flex items-start gap-2;
+}
+
+/* Git Status Modal */
+.git-status-list {
+  @apply space-y-2 max-h-[60vh] overflow-y-auto;
+}
+
+.git-status-item {
+  @apply flex items-center gap-3 p-3 bg-gray-900/50 rounded-lg border border-gray-700;
+}
+
+.git-status-path {
+  @apply font-mono text-sm text-gray-300 flex-1;
+}
+
+.git-status-badge {
+  @apply px-2 py-1 text-xs bg-gray-700 text-gray-300 rounded;
+}
+
+/* Animations */
+@keyframes slide-down {
+  from {
+    opacity: 0;
+    max-height: 0;
+  }
+  to {
+    opacity: 1;
+    max-height: 1000px;
+  }
+}
+
+.animate-slide-down {
+  animation: slide-down 0.3s ease-out;
+}
+
+/* Scrollbar for panels */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #3a3a4a;
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #5a5a6a;
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .server-grid {
+    @apply grid-cols-1;
+  }
+  
+  .modal-content {
+    @apply max-w-full mx-4;
+  }
+}
+
+/* Focus visible for accessibility */
+*:focus-visible {
+  @apply outline-2 outline-green-500 outline-offset-2;
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
