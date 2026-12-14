@@ -20,6 +20,6 @@
       "@/*": ["src/renderer/*"]
     }
   },
-  "include": ["src/renderer", "vite.config.ts"],
+  "include": ["src/renderer"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

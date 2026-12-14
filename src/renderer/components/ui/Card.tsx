@@ -178,10 +178,10 @@ export function StatCard({
 // Server Card
 // ========================================
 
-import { Server, Play, Square, RotateCcw, Settings, Trash2, ChevronDown, ChevronUp, ExternalLink } from 'lucide-react';
+import { Server, Play, Square, RotateCcw, Settings, ChevronDown, ChevronUp, ExternalLink } from 'lucide-react';
 import { Button, IconButton, ToggleButton } from './Button';
 import { Badge } from './Badge';
-import { formatUptime, formatBytes, getServerTypeColor, getServerTypeBadge } from '../../lib/utils';
+import { formatUptime, formatBytes, getServerTypeBadge } from '../../lib/utils';
 import { SERVER_STATE_LABELS } from '../../lib/types';
 import type { ServerConfig, ServerStatus, ServerState } from '../../lib/types';
 
@@ -215,7 +215,7 @@ export function ServerCard({
   onSync,
 }: ServerCardProps) {
   const state = status?.state || 'stopped';
-  const syncStatus = status?.sync_status || 'idle';
+  const syncStatus = status?.syncStatus || 'idle';
   const isRunning = state === 'running';
   const isStarting = state === 'starting';
   const isStopping = state === 'stopping';

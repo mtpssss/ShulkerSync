@@ -134,7 +134,7 @@ IconButton.displayName = 'IconButton';
 // ========================================
 
 import { useState, useRef, useEffect } from 'react';
-import { ChevronDown, X } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { Portal } from './Portal';
 
 interface SplitButtonProps {
@@ -268,7 +268,7 @@ export function SplitButton({
 // Toggle Button
 // ========================================
 
-interface ToggleButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+interface ToggleButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onChange' | 'aria-pressed'> {
   pressed: boolean;
   onChange: (pressed: boolean) => void;
   children: ReactNode;
