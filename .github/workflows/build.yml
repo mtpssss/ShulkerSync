@@ -53,12 +53,15 @@ jobs:
       - name: Build Windows MSI installer only
         run: npm run tauri build -- --bundles msi
 
-      - name: Upload MSI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: shulkersync-windows-msi
-          path: src-tauri/target/release/bundle/msi/*.msi
-          if-no-files-found: error
+      - name: Verify MSI installer output
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem -Path "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
+          if (-not $msi) {
+            Write-Error "No MSI installer found in src-tauri/target/release/bundle/msi/"
+            exit 1
+          }
+          $msi | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Determine release tag
         id: tag
