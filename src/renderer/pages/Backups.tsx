@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   Database,
   Download,
@@ -9,24 +9,32 @@ import {
   Clock,
   Calendar,
   Search,
-  Filter,
   MoreVertical,
-  Eye,
   AlertTriangle,
   CheckCircle,
   Loader2,
   Plus,
+  Globe,
+  Settings,
+  Pause,
+  Play,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { Card, StatCard } from '../components/ui/Card';
-import { Button, IconButton, SplitButton, ToggleButton } from '../components/ui/Button';
+import { InteractiveGlassCard } from '../components/ui/InteractiveGlassCard';
+import { AsciiEmptyState } from '../components/ui/MinecraftArt';
+import { Button, SplitButton } from '../components/ui/Button';
 import { Input, Select } from '../components/ui/Input';
-import { Badge, StatusBadge } from '../components/ui/Badge';
+import { Badge } from '../components/ui/Badge';
 import { Modal, ConfirmDialog } from '../components/ui/Portal';
-import { DropdownMenu } from '../components/ui/DropdownMenu';
-import { useServersStore, useBackupsStore, useUIStore } from '../lib/store';
+import { DropdownMenu, type DropdownMenuItem } from '../components/ui/DropdownMenu';
+import {
+  GlobalServerSwitcherBar,
+  useResolvedServer,
+} from '../components/minecraft/ActiveServerContext';
+import { useBackupsStore } from '../lib/store';
 import { useToast } from '../components/ui/Toast';
-import { formatDateTime, formatBytes, formatRelativeTime, generateId } from '../lib/utils';
+import { formatDateTime, formatBytes, formatRelativeTime, formatDuration, generateId } from '../lib/utils';
 import type { BackupInfo, BackupType, BackupStatus, ScheduledTask } from '../lib/types';
 
 // ========================================
@@ -34,31 +42,45 @@ import type { BackupInfo, BackupType, BackupStatus, ScheduledTask } from '../lib
 // ========================================
 
 export function BackupsPage() {
-  const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
-  const { servers } = useServersStore();
-  const { backups, tasks, addBackup, updateBackup, deleteBackup, addTask, updateTask, deleteTask } = useBackupsStore();
+  const { backups, tasks } = useBackupsStore();
+  const { server, status, allServers, isRouteBound, selectServer } = useResolvedServer();
 
-  const server = serverId ? servers[serverId] : null;
-  const serverBackups = serverId ? backups[serverId] || [] : [];
-  const serverTasks = serverId ? tasks[serverId] || [] : [];
+  const serverBackups = server ? backups[server.id] || [] : [];
+  const serverTasks = server ? tasks[server.id] || [] : [];
 
   if (!server) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <Card variant="glass" padding="xl" className="text-center max-w-md">
-          <Database className="w-16 h-16 text-text-muted/50 mx-auto mb-4" />
-          <h2 className="text-xl font-semibold text-text-primary mb-2">No Server Selected</h2>
-          <p className="text-text-muted mb-6">Select a server to manage backups.</p>
-          <Button variant="primary" leftIcon={<Database className="w-4 h-4" />} asChild>
-            <navigate to="/servers">Browse Servers</navigate>
-          </Button>
-        </Card>
+      <div className="mx-auto max-w-3xl py-8">
+        <AsciiEmptyState
+          preset="creeper"
+          tag="NO SERVERS YET"
+          title="Create a server to manage backups"
+          description="Create a server first to schedule or restore world snapshots."
+          action={
+            <Button variant="primary" leftIcon={<Database className="w-4 h-4" />} onClick={() => navigate('/servers')}>
+              Go to Servers
+            </Button>
+          }
+        />
       </div>
     );
   }
 
-  return <BackupsView server={server} backups={serverBackups} tasks={serverTasks} />;
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      {!isRouteBound && (
+        <GlobalServerSwitcherBar
+          activeServer={server}
+          status={status}
+          allServers={allServers}
+          onSelect={selectServer}
+          sectionLabel="Backups"
+        />
+      )}
+      <BackupsView server={server} backups={serverBackups} tasks={serverTasks} />
+    </div>
+  );
 }
 
 // ========================================
@@ -73,6 +95,7 @@ interface BackupsViewProps {
 
 function BackupsView({ server, backups, tasks }: BackupsViewProps) {
   const { addToast } = useToast();
+  const { addBackup, deleteBackup, updateTask, deleteTask } = useBackupsStore();
   const [creating, setCreating] = useState(false);
   const [createType, setCreateType] = useState<BackupType>('full');
   const [createName, setCreateName] = useState('');
@@ -153,10 +176,10 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
 
   const getStatusConfig = (status: BackupStatus) => {
     switch (status) {
-      case 'completed': return { label: 'Completed', color: 'text-green-400', bg: 'bg-green-500/10 border-green-500/20', icon: CheckCircle };
-      case 'running': return { label: 'Running', color: 'text-blue-400', bg: 'bg-blue-500/10 border-blue-500/20', icon: Loader2 };
-      case 'pending': return { label: 'Pending', color: 'text-yellow-400', bg: 'bg-yellow-500/10 border-yellow-500/20', icon: Clock };
-      case 'failed': return { label: 'Failed', color: 'text-red-400', bg: 'bg-red-500/10 border-red-500/20', icon: AlertTriangle };
+      case 'completed': return { label: 'Completed', color: 'text-semantic-success', bg: 'bg-semantic-success/[0.12] border-semantic-success/25', icon: CheckCircle };
+      case 'running': return { label: 'Running', color: 'text-semantic-info', bg: 'bg-semantic-info/[0.12] border-semantic-info/25', icon: Loader2 };
+      case 'pending': return { label: 'Pending', color: 'text-semantic-warning', bg: 'bg-semantic-warning/[0.12] border-semantic-warning/25', icon: Clock };
+      case 'failed': return { label: 'Failed', color: 'text-semantic-error', bg: 'bg-semantic-error/[0.12] border-semantic-error/25', icon: AlertTriangle };
     }
   };
 
@@ -174,12 +197,12 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-xl bg-orange-500/10 flex items-center justify-center">
-            <Database className="w-6 h-6 text-orange-400" />
+          <div className="w-12 h-12 rounded-xl border border-border-secondary bg-bg-tertiary/75 flex items-center justify-center">
+            <Database className="w-6 h-6 text-text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-text-primary">Backups</h1>
-            <p className="text-text-muted">{server.name}</p>
+            <h1 className="text-2xl font-bold tracking-tight text-text-primary">Backups</h1>
+            <p className="font-mono text-xs text-text-muted">{server.name}</p>
           </div>
         </div>
         <SplitButton
@@ -198,10 +221,10 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
 
       {/* Stats */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <StatCard title="Total Backups" value={stats.total} icon={<Database className="w-5 h-5 text-blue-400" />} />
-        <StatCard title="Completed" value={stats.completed} icon={<CheckCircle className="w-5 h-5 text-green-400" />} trend={{ value: stats.total > 0 ? (stats.completed / stats.total * 100) : 0, label: 'success rate' }} />
-        <StatCard title="Pending" value={stats.pending} icon={<Clock className="w-5 h-5 text-yellow-400" />} />
-        <StatCard title="Total Size" value={formatBytes(stats.totalSize)} icon={<Download className="w-5 h-5 text-purple-400" />} />
+        <StatCard title="Total Backups" value={stats.total} icon={<Database className="w-5 h-5" />} />
+        <StatCard title="Completed" value={stats.completed} icon={<CheckCircle className="w-5 h-5 text-semantic-success" />} trend={{ value: stats.total > 0 ? (stats.completed / stats.total * 100) : 0, label: 'success rate' }} />
+        <StatCard title="Pending" value={stats.pending} icon={<Clock className="w-5 h-5 text-semantic-warning" />} />
+        <StatCard title="Total Size" value={formatBytes(stats.totalSize)} icon={<Download className="w-5 h-5" />} />
       </div>
 
       {/* Scheduled Tasks */}
@@ -241,16 +264,16 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
       )}
 
       {/* Backup List */}
-      <Card>
-        <div className="p-5 border-b border-border-primary flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <h2 className="text-lg font-semibold text-text-primary flex items-center gap-2">
-            <Database className="w-5 h-5 text-orange-400" />
+      <Card padding="none">
+        <div className="p-5 border-b border-border-primary flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <h2 className="text-base font-semibold text-text-primary flex items-center gap-2.5">
+            <Database className="w-4 h-4 text-text-primary" />
             Backup History
           </h2>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <Select
               value={filterStatus}
-              onChange={(e) => setFilterStatus(e.target.value as any)}
+              onChange={(e) => setFilterStatus(e.target.value as BackupStatus | 'all')}
               options={[
                 { value: 'all', label: 'All Status' },
                 { value: 'completed', label: 'Completed' },
@@ -258,11 +281,12 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
                 { value: 'pending', label: 'Pending' },
                 { value: 'failed', label: 'Failed' },
               ]}
+              fullWidth={false}
               className="w-36"
             />
             <Select
               value={filterType}
-              onChange={(e) => setFilterType(e.target.value as any)}
+              onChange={(e) => setFilterType(e.target.value as BackupType | 'all')}
               options={[
                 { value: 'all', label: 'All Types' },
                 { value: 'full', label: 'Full' },
@@ -270,83 +294,88 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
                 { value: 'world_only', label: 'World Only' },
                 { value: 'config_only', label: 'Config Only' },
               ]}
+              fullWidth={false}
               className="w-36"
             />
             <Input
-              placeholder="Search..."
+              placeholder="Search backups…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               leftIcon={<Search className="w-4 h-4" />}
+              fullWidth={false}
               className="w-56"
             />
           </div>
         </div>
 
         {filteredBackups.length === 0 ? (
-          <div className="p-12 text-center">
-            <Database className="w-16 h-16 text-text-muted/50 mx-auto mb-4" />
-            <h3 className="text-lg font-medium text-text-primary mb-2">No backups found</h3>
-            <p className="text-text-muted mb-4">Create your first backup to get started</p>
+          <div className="p-8 text-center">
+            <Database className="w-12 h-12 text-text-muted/50 mx-auto mb-3" />
+            <h3 className="text-base font-semibold text-text-primary mb-1">No backups found</h3>
+            <p className="text-sm text-text-muted mb-5">Create your first backup snapshot to protect your world.</p>
             <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setCreating(true)}>
               Create Backup
             </Button>
           </div>
         ) : (
-          <div className="divide-y divide-border-primary">
+          <div className="p-4 space-y-3">
             {filteredBackups.map(backup => {
               const statusConfig = getStatusConfig(backup.status);
               const StatusIcon = statusConfig.icon;
               return (
-                <div key={backup.id} className="p-4 hover:bg-bg-tertiary/50 transition-colors flex items-center gap-4">
-                  <div className={cn('w-12 h-12 rounded-lg flex items-center justify-center flex-shrink-0', statusConfig.bg.replace('border-', ''))}>
-                    <StatusIcon className={cn('w-5 h-5', statusConfig.color)} />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-medium text-text-primary truncate">{backup.name}</h3>
-                      <Badge variant="neutral" className="font-mono text-xs">{getTypeLabel(backup.type)}</Badge>
-                      <Badge className={cn('font-medium', statusConfig.color.replace('text-', 'bg-').replace('400', '500/10'), 'border-current/20')}>{statusConfig.label}</Badge>
+                <InteractiveGlassCard key={backup.id} padding="md" tiltDegree={1.8} hoverLift={-2} hoverScale={1.004}>
+                  <div className="flex items-center gap-4">
+                    <div className={cn('w-11 h-11 rounded-xl border flex items-center justify-center flex-shrink-0', statusConfig.bg)}>
+                      <StatusIcon className={cn('w-5 h-5', statusConfig.color)} />
                     </div>
-                    <div className="flex items-center gap-4 mt-1 text-sm text-text-muted">
-                      <span className="font-mono">{formatBytes(backup.size)}</span>
-                      <span>{formatRelativeTime(backup.startedAt)}</span>
-                      {backup.completedAt && (
-                        <span>Duration: {formatDuration(new Date(backup.completedAt).getTime() - new Date(backup.startedAt).getTime())}</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-medium text-text-primary truncate">{backup.name}</h3>
+                        <Badge variant="neutral" size="sm" className="font-mono text-xs">{getTypeLabel(backup.type)}</Badge>
+                        <Badge variant="neutral" size="sm" className={cn(statusConfig.color)}>{statusConfig.label}</Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 mt-1 text-xs font-mono text-text-muted tabular-nums">
+                        <span>{formatBytes(backup.size)}</span>
+                        <span>{formatRelativeTime(backup.startedAt)}</span>
+                        {backup.completedAt && (
+                          <span>Duration: {formatDuration(new Date(backup.completedAt).getTime() - new Date(backup.startedAt).getTime())}</span>
+                        )}
+                      </div>
+                      {backup.error && (
+                        <p className="text-xs text-semantic-error mt-1 flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          {backup.error}
+                        </p>
                       )}
                     </div>
-                    {backup.error && (
-                      <p className="text-sm text-red-400 mt-1 flex items-center gap-1">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {backup.error}
-                      </p>
-                    )}
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      {backup.status === 'completed' && (
+                        <>
+                          <Button variant="ghost" size="icon" onClick={() => handleRestore(backup)} aria-label="Restore">
+                            <RotateCcw className="w-4 h-4" />
+                          </Button>
+                          <Button variant="ghost" size="icon" onClick={() => handleDownload(backup)} aria-label="Download">
+                            <Download className="w-4 h-4" />
+                          </Button>
+                        </>
+                      )}
+                      <DropdownMenu
+                        align="end"
+                        trigger={
+                          <Button variant="ghost" size="icon">
+                            <MoreVertical className="w-4 h-4" />
+                          </Button>
+                        }
+                        items={([
+                          backup.status === 'completed' ? { label: 'Restore', onClick: () => handleRestore(backup), icon: <RotateCcw className="w-4 h-4" /> } : null,
+                          backup.status === 'completed' ? { label: 'Download', onClick: () => handleDownload(backup), icon: <Download className="w-4 h-4" /> } : null,
+                          { type: 'separator' as const },
+                          { label: 'Delete', onClick: () => handleDeleteBackup(backup.id), icon: <Trash2 className="w-4 h-4" />, danger: true },
+                        ] as Array<DropdownMenuItem | null>).filter((item): item is DropdownMenuItem => item !== null)}
+                      />
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    {backup.status === 'completed' && (
-                      <>
-                        <Button variant="ghost" size="icon" onClick={() => handleRestore(backup)} aria-label="Restore">
-                          <RotateCcw className="w-4 h-4" />
-                        </Button>
-                        <Button variant="ghost" size="icon" onClick={() => handleDownload(backup)} aria-label="Download">
-                          <Download className="w-4 h-4" />
-                        </Button>
-                      </>
-                    )}
-                    <DropdownMenu
-                      trigger={
-                        <Button variant="ghost" size="icon">
-                          <MoreVertical className="w-4 h-4" />
-                        </Button>
-                      }
-                      items={[
-                        backup.status === 'completed' && { label: 'Restore', onClick: () => handleRestore(backup), icon: <RotateCcw className="w-4 h-4" /> },
-                        backup.status === 'completed' && { label: 'Download', onClick: () => handleDownload(backup), icon: <Download className="w-4 h-4" /> },
-                        { type: 'separator' },
-                        { label: 'Delete', onClick: () => handleDeleteBackup(backup.id), icon: <Trash2 className="w-4 h-4" />, danger: true },
-                      ].filter(Boolean)}
-                    />
-                  </div>
-                </div>
+                </InteractiveGlassCard>
               );
             })}
           </div>
@@ -399,7 +428,3 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
     </div>
   );
 }
-
-// Missing imports
-import { Globe, Settings, Pause, Play } from 'lucide-react';
-import { formatDuration } from '../lib/utils';

@@ -1,6 +1,5 @@
-import { useState, useRef, useEffect, useImperativeHandle, forwardRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { listen } from '@tauri-apps/api/event';
+import { useState, useRef, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Terminal,
   Send,
@@ -10,53 +9,65 @@ import {
   Search,
   ChevronUp,
   ChevronDown,
-  Filter,
-  X,
-  Loader2,
   Maximize2,
   Minimize2,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { Card } from '../components/ui/Card';
-import { Button, IconButton, ToggleButton } from '../components/ui/Button';
+import { AsciiEmptyState } from '../components/ui/MinecraftArt';
+import { Button, ToggleButton } from '../components/ui/Button';
 import { Input, Select } from '../components/ui/Input';
 import { Badge, StatusBadge } from '../components/ui/Badge';
-import { Modal } from '../components/ui/Portal';
-import { useServersStore, useUIStore } from '../lib/store';
+import {
+  GlobalServerSwitcherBar,
+  useResolvedServer,
+} from '../components/minecraft/ActiveServerContext';
+import { useServersStore } from '../lib/store';
 import { useToast } from '../components/ui/Toast';
-import { formatDateTime, generateId } from '../lib/utils';
+import { formatDateTime } from '../lib/utils';
 import { sendServerCommand } from '../lib/minecraftApi';
-import type { LogEntry, ConsoleCommand } from '../lib/types';
+import type { LogEntry } from '../lib/types';
 
 // ========================================
 // Console Page
 // ========================================
 
 export function ConsolePage() {
-  const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
-  const { servers, statuses } = useServersStore();
-
-  const server = serverId ? servers[serverId] : null;
-  const status = serverId ? statuses[serverId] : null;
+  const { server, status, allServers, isRouteBound, selectServer } = useResolvedServer();
 
   if (!server) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <Card variant="glass" padding="xl" className="text-center max-w-md">
-          <Terminal className="w-16 h-16 text-text-muted/50 mx-auto mb-4" />
-          <h2 className="text-xl font-semibold text-text-primary mb-2">No Server Selected</h2>
-          <p className="text-text-muted mb-6">Select a server from the sidebar to access the console.</p>
-          <Button variant="primary" leftIcon={<Terminal className="w-4 h-4" />} onClick={() => navigate('/servers')}>
-            Browse Servers
-          </Button>
-        </Card>
+      <div className="mx-auto max-w-3xl py-8">
+        <AsciiEmptyState
+          preset="creeper"
+          tag="NO SERVERS YET"
+          title="Create a server to open the interactive console"
+          description="Stream real-time stdout logs and dispatch administrative commands directly to a running server."
+          action={
+            <Button variant="primary" leftIcon={<Terminal className="w-4 h-4" />} onClick={() => navigate('/servers')}>
+              Go to Servers
+            </Button>
+          }
+        />
       </div>
     );
   }
 
   return (
-    <ConsoleView server={server} status={status} />
+    <div className="flex flex-1 flex-col h-full min-h-0 overflow-hidden">
+      {!isRouteBound && (
+        <GlobalServerSwitcherBar
+          activeServer={server}
+          status={status}
+          allServers={allServers}
+          onSelect={selectServer}
+          sectionLabel="Console"
+        />
+      )}
+      <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
+        <ConsoleView server={server} status={status} />
+      </div>
+    </div>
   );
 }
 
@@ -70,7 +81,7 @@ interface ConsoleViewProps {
 }
 
 function ConsoleView({ server, status }: ConsoleViewProps) {
-  const { logs, addLog, clearLogs: clearLogsAction } = useServersStore();
+  const { logs, clearLogs: clearLogsAction } = useServersStore();
   const { addToast } = useToast();
 
   const serverLogs = logs[server.id] || [];
@@ -81,35 +92,10 @@ function ConsoleView({ server, status }: ConsoleViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
   const [expanded, setExpanded] = useState(false);
-  const [commandHistory, setCommandHistory] = useState<ConsoleCommand[]>([]);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-
-    listen<LogEntry>('server-log', event => {
-      if (event.payload.serverId === server.id) {
-        addLog({
-          ...event.payload,
-          timestamp: new Date(event.payload.timestamp),
-        });
-      }
-    }).then(stopListening => {
-      if (disposed) stopListening();
-      else unlisten = stopListening;
-    }).catch(cause => {
-      addToast({ type: 'error', title: 'Console unavailable', message: String(cause) });
-    });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [server.id, addLog, addToast]);
 
   const filteredLogs = serverLogs
     .filter(log => filter === 'all' || log.level === filter)
@@ -214,48 +200,49 @@ function ConsoleView({ server, status }: ConsoleViewProps) {
   };
 
   return (
-    <div className={cn('flex flex-col h-full', expanded && 'fixed inset-4 z-50 bg-bg-primary')}>
-      {/* Header */}
-      <div className="flex items-center justify-between p-4 border-b border-border-primary bg-bg-secondary/50 flex-shrink-0">
-        <div className="flex items-center gap-4">
-          <div className="w-10 h-10 rounded-xl bg-accent-primary/10 flex items-center justify-center">
-            <Terminal className="w-5 h-5 text-accent-primary" />
+    <div className={cn('glass flex flex-1 flex-col h-full min-h-0 overflow-hidden rounded-2xl', expanded && 'fixed inset-4 z-50 glass-strong')}>
+      {/* Pinned Console Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-border-primary shrink-0">
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-xl border border-border-secondary bg-bg-tertiary/75 flex items-center justify-center">
+            <Terminal className="w-5 h-5 text-text-primary" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-text-primary">{server.name}</h1>
-            <div className="flex items-center gap-2 text-sm text-text-muted">
+            <h1 className="text-lg font-semibold text-text-primary">{server.name}</h1>
+            <div className="flex items-center gap-2 text-xs text-text-muted">
               <StatusBadge state={status?.state as any} size="sm" showLabel />
-              {status?.pid && <Badge variant="neutral" className="font-mono">PID: {status.pid}</Badge>}
+              {status?.pid && <Badge variant="neutral" size="sm" className="font-mono">PID: {status.pid}</Badge>}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="hidden sm:flex items-center gap-2">
-            <Select
-              value={filter}
-              onChange={(e) => setFilter(e.target.value as any)}
-              options={[
-                { value: 'all', label: 'All' },
-                { value: 'info', label: 'Info' },
-                { value: 'warn', label: 'Warn' },
-                { value: 'error', label: 'Error' },
-              ]}
-              className="w-28"
-            />
-            <Input
-              placeholder="Search..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              leftIcon={<Search className="w-4 h-4" />}
-              className="w-48"
-            />
-          </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <Select
+            value={filter}
+            onChange={(e) => setFilter(e.target.value as any)}
+            options={[
+              { value: 'all', label: 'All Levels' },
+              { value: 'info', label: 'Info' },
+              { value: 'warn', label: 'Warn' },
+              { value: 'error', label: 'Error' },
+            ]}
+            fullWidth={false}
+            className="w-32"
+          />
+          <Input
+            placeholder="Filter output…"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            leftIcon={<Search className="w-4 h-4" />}
+            fullWidth={false}
+            className="w-48"
+          />
           <ToggleButton
             pressed={autoScroll}
             onChange={setAutoScroll}
-            variant="ghost"
+            variant="secondary"
             size="icon"
+            className="h-10 w-10"
             aria-label={autoScroll ? 'Disable auto-scroll' : 'Enable auto-scroll'}
           >
             {autoScroll ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
@@ -275,74 +262,76 @@ function ConsoleView({ server, status }: ConsoleViewProps) {
         </div>
       </div>
 
-      {/* Console Output */}
-      <div className="flex-1 overflow-hidden relative" ref={containerRef}>
-        <div className="h-full overflow-y-auto p-4 font-mono text-sm bg-bg-primary" style={{ fontFamily: 'var(--font-mono)' }}>
-          <div className="space-y-1 min-h-full">
-            {filteredLogs.length === 0 ? (
-              <div className="flex items-center justify-center h-64 text-text-muted/50">
-                <div className="text-center">
-                  <Terminal className="w-12 h-12 mx-auto mb-3 opacity-50" />
-                  <p>No console output yet</p>
-                  <p className="text-xs mt-1">Start the server to see logs here</p>
-                </div>
+      {/* Isolated Scrollable Log Output Container */}
+      <div
+        ref={containerRef}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 sm:p-5 font-mono text-sm bg-bg-primary/45 scrollbar-thin"
+        style={{ fontFamily: 'var(--font-mono)' }}
+      >
+        <div className="space-y-1 min-w-0">
+          {filteredLogs.length === 0 ? (
+            <div className="flex items-center justify-center h-56 text-text-muted/50">
+              <div className="text-center">
+                <Terminal className="w-12 h-12 mx-auto mb-3 opacity-50" />
+                <p>No console output yet</p>
+                <p className="text-xs mt-1">Start the server to see logs here</p>
               </div>
-            ) : (
-              filteredLogs.slice().reverse().map((log, index) => (
-                <div
-                  key={`${log.id}-${index}`}
-                  className={cn(
-                    'flex items-start gap-2 px-2 py-0.5 rounded',
-                    'hover:bg-bg-tertiary/50 transition-colors',
-                    getLevelColor(log.level)
-                  )}
-                >
-                  <span className="text-text-muted/50 shrink-0 font-mono text-xs w-20">
-                    {formatDateTime(log.timestamp).split(', ')[1]}
-                  </span>
-                  <span className={cn('px-1.5 py-0.5 rounded text-xs font-medium shrink-0', getLevelBadge(log.level))}>
-                    {log.level.toUpperCase()}
-                  </span>
-                  <span className="flex-1 break-all whitespace-pre-wrap text-sm leading-relaxed">
-                    {log.message}
-                  </span>
-                </div>
-              ))
-            )}
-            <div ref={logsEndRef} />
-          </div>
-        </div>
-
-        {/* Input Area */}
-        <div className="absolute bottom-0 left-0 right-0 border-t border-border-primary bg-bg-secondary/95 backdrop-blur-sm p-3">
-          <div className="flex items-center gap-2">
-            <span className="text-green-400 font-mono text-sm shrink-0">&gt;</span>
-            <input
-              ref={inputRef}
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              className="flex-1 bg-transparent border-none text-white font-mono text-sm focus:outline-none"
-              placeholder="Enter command... (↑/↓ for history)"
-              disabled={status?.state !== 'running'}
-            />
-            <Button
-              variant="primary"
-              size="icon"
-              onClick={handleSendCommand}
-              disabled={!input.trim() || status?.state !== 'running'}
-              aria-label="Send command"
-            >
-              <Send className="w-4 h-4" />
-            </Button>
-          </div>
-          {status?.state !== 'running' && (
-            <p className="text-xs text-text-muted mt-1 text-center">
-              Server is not running. Start the server to send commands.
-            </p>
+            </div>
+          ) : (
+            filteredLogs.slice().reverse().map((log, index) => (
+              <div
+                key={`${log.id}-${index}`}
+                className={cn(
+                  'flex items-start gap-2 px-2 py-0.5 rounded min-w-0',
+                  'hover:bg-bg-tertiary/50 transition-colors',
+                  getLevelColor(log.level)
+                )}
+              >
+                <span className="text-text-muted/50 shrink-0 font-mono text-xs w-20">
+                  {formatDateTime(log.timestamp).split(', ')[1]}
+                </span>
+                <span className={cn('px-1.5 py-0.5 rounded text-xs font-medium shrink-0', getLevelBadge(log.level))}>
+                  {log.level.toUpperCase()}
+                </span>
+                <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-sm leading-relaxed">
+                  {log.message}
+                </span>
+              </div>
+            ))
           )}
+          <div ref={logsEndRef} />
         </div>
+      </div>
+
+      {/* Pinned Bottom Command Input Bar */}
+      <div className="shrink-0 border-t border-border-primary glass-strong p-3.5">
+        <div className="flex items-center gap-2.5">
+          <span className="text-text-primary font-mono text-sm font-bold shrink-0">&gt;_</span>
+          <input
+            ref={inputRef}
+            type="text"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            className="flex-1 min-w-0 bg-transparent border-none text-text-primary placeholder-text-muted font-mono text-sm focus:outline-none"
+            placeholder="Enter command… (↑/↓ for history)"
+            disabled={status?.state !== 'running'}
+          />
+          <Button
+            variant="primary"
+            size="icon"
+            onClick={handleSendCommand}
+            disabled={!input.trim() || status?.state !== 'running'}
+            aria-label="Send command"
+          >
+            <Send className="w-4 h-4" />
+          </Button>
+        </div>
+        {status?.state !== 'running' && (
+          <p className="text-xs text-text-muted mt-1 text-center">
+            Server is not running. Start the server to send commands.
+          </p>
+        )}
       </div>
     </div>
   );

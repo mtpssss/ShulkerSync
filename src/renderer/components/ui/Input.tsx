@@ -45,6 +45,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
       value,
       onChange,
       onBlur,
+      type,
       ...props
     },
     ref
@@ -64,25 +65,27 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
     };
 
     return (
-      <div className={cn('w-full', fullWidth && 'max-w-full')}>
+      <div className={cn(fullWidth ? 'w-full max-w-full' : 'inline-block', className)}>
         {label && (
           <label htmlFor={id} className="label">
             {label}
           </label>
         )}
-        <div className="relative">
+        <div className="relative flex items-center">
           {leftIcon && (
-            <div className="absolute left-3 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none">
+            <div className="pointer-events-none absolute left-0 top-0 flex h-10 w-10 items-center justify-center text-text-muted">
               {leftIcon}
             </div>
           )}
           <input
             ref={ref}
             id={id}
+            type={type}
             className={cn(
               'input',
-              leftIcon && 'pl-10',
-              (rightIcon || clearable || loading) && 'pr-10',
+              type === 'color' && 'h-10 w-16 cursor-pointer p-1',
+              leftIcon && '!pl-10',
+              (rightIcon || clearable || loading) && '!pr-10',
               error && 'input-error'
             )}
             aria-describedby={error ? errorId : helperText ? helperId : undefined}
@@ -385,7 +388,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
     };
 
     return (
-      <div className={cn('w-full', fullWidth && 'max-w-full')}>
+      <div className={cn(fullWidth ? 'w-full max-w-full' : 'inline-block', className)}>
         {label && (
           <label htmlFor={id} className="label">
             {label}
@@ -397,10 +400,9 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
             type="button"
             id={id}
             className={cn(
-              'select-trigger',
+              'select-trigger w-full',
               clearable && selectedValue && 'pr-16',
-              error && 'input-error',
-              className
+              error && 'input-error'
             )}
             aria-haspopup="listbox"
             aria-expanded={open}
@@ -783,15 +785,15 @@ export const Switch = forwardRef<HTMLInputElement, SwitchProps>(
     const id = providedId || generatedId;
 
     const sizes = {
-      sm: 'w-8 h-4.5',
-      md: 'w-11 h-6',
-      lg: 'w-14 h-7.5',
+      sm: 'w-9 h-5 p-0.5',
+      md: 'w-11 h-6 p-0.5',
+      lg: 'w-14 h-7 p-0.5',
     };
 
     const thumbSizes = {
       sm: 'w-3.5 h-3.5',
-      md: 'w-5 h-5',
-      lg: 'w-6 h-6',
+      md: 'w-4.5 h-4.5',
+      lg: 'w-5.5 h-5.5',
     };
 
     const translateSizes = {
@@ -806,12 +808,12 @@ export const Switch = forwardRef<HTMLInputElement, SwitchProps>(
           role="switch"
           type="button"
           className={cn(
-            'relative inline-flex flex-shrink-0 items-center rounded-full border-2 transition-colors',
-            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary focus-visible:ring-offset-2',
+            'relative inline-flex flex-shrink-0 items-center rounded-full border transition-all duration-150 active:scale-[0.96]',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-bg-primary',
             'disabled:opacity-50 disabled:cursor-not-allowed',
             props.checked
-              ? 'bg-accent-primary border-accent-primary'
-              : 'bg-bg-tertiary border-border-primary',
+              ? 'bg-accent-primary border-accent-primary shadow-glow'
+              : 'bg-bg-tertiary/80 border-border-secondary',
             sizes[size],
             className
           )}
@@ -821,7 +823,8 @@ export const Switch = forwardRef<HTMLInputElement, SwitchProps>(
         >
           <span
             className={cn(
-              'pointer-events-none inline-block rounded-full bg-white shadow-lg transform transition-transform',
+              'pointer-events-none inline-block rounded-full shadow-sm transform transition-transform duration-150',
+              props.checked ? 'bg-text-inverse' : 'bg-text-primary/80',
               thumbSizes[size],
               props.checked && translateSizes[size]
             )}

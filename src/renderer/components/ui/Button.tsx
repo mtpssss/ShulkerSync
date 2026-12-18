@@ -39,7 +39,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
 
     const sizes = {
       sm: 'btn-sm',
-      md: 'px-4 py-2 text-sm gap-2',
+      md: 'px-4 text-sm gap-2 h-10',
       lg: 'btn-lg',
       icon: 'btn-icon',
     };
@@ -273,7 +273,7 @@ interface ToggleButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>
   onChange: (pressed: boolean) => void;
   children: ReactNode;
   variant?: 'primary' | 'secondary' | 'ghost';
-  size?: 'sm' | 'md' | 'lg';
+  size?: 'sm' | 'md' | 'lg' | 'icon';
 }
 
 export function ToggleButton({
@@ -286,23 +286,26 @@ export function ToggleButton({
   ...props
 }: ToggleButtonProps) {
   const variants = {
-    primary: 'bg-accent-primary/10 text-accent-primary border border-accent-primary/20 hover:bg-accent-primary/20 data-[pressed=true]:bg-accent-primary data-[pressed=true]:text-text-inverse data-[pressed=true]:border-accent-primary',
-    secondary: 'bg-bg-tertiary text-text-secondary border border-border-primary hover:bg-bg-elevated data-[pressed=true]:bg-accent-primary/10 data-[pressed=true]:text-accent-primary data-[pressed=true]:border-accent-primary/20',
-    ghost: 'bg-transparent text-text-muted hover:bg-bg-tertiary data-[pressed=true]:bg-accent-primary/10 data-[pressed=true]:text-accent-primary data-[pressed=true]:border-accent-primary/20',
+    primary: 'bg-bg-tertiary/70 text-text-secondary border border-border-primary hover:text-text-primary data-[pressed=true]:bg-accent-primary data-[pressed=true]:text-text-inverse data-[pressed=true]:border-accent-primary data-[pressed=true]:shadow-glow',
+    secondary: 'bg-bg-tertiary/60 text-text-secondary border border-border-primary hover:bg-bg-elevated hover:text-text-primary data-[pressed=true]:bg-accent-primary data-[pressed=true]:text-text-inverse data-[pressed=true]:border-accent-primary data-[pressed=true]:shadow-glow',
+    ghost: 'bg-transparent text-text-muted hover:text-text-primary hover:bg-bg-tertiary/60 data-[pressed=true]:bg-accent-primary data-[pressed=true]:text-text-inverse data-[pressed=true]:shadow-glow',
   };
 
   const sizes = {
-    sm: 'px-3 py-1.5 text-sm gap-1.5',
-    md: 'px-4 py-2 text-sm gap-2',
-    lg: 'px-5 py-2.5 text-base gap-2',
+    sm: 'px-3 h-[34px] text-xs gap-1.5',
+    md: 'px-4 h-10 text-sm gap-2',
+    lg: 'px-5 h-11 text-base gap-2',
+    icon: 'h-9 w-9 p-0',
   };
 
   return (
     <button
+      type="button"
+      data-pressed={pressed}
       className={cn(
-        'inline-flex items-center justify-center font-medium rounded-xl transition-all duration-200',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary',
-        'disabled:opacity-50 disabled:cursor-not-allowed',
+        'inline-flex items-center justify-center font-medium rounded-lg transition-all duration-150 active:scale-[0.97]',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-primary/70',
+        'disabled:opacity-45 disabled:cursor-not-allowed',
         variants[variant],
         sizes[size],
         className

@@ -1,3 +1,4 @@
+import { AnimatePresence, motion } from 'framer-motion';
 import type { Notification } from '../../lib/types';
 import { X, CheckCircle, AlertCircle, AlertTriangle, Info } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -31,11 +32,16 @@ export function Toast({ notification, onClose }: ToastProps) {
   const borderColor = BORDER_COLORS[notification.type];
 
   return (
-    <div
+    <motion.div
+      layout
+      initial={{ opacity: 0, x: 24, scale: 0.96 }}
+      animate={{ opacity: 1, x: 0, scale: 1 }}
+      exit={{ opacity: 0, x: 24, scale: 0.96 }}
+      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
       className={cn(
-        'toast flex items-start gap-3',
+        'glass-strong flex items-start gap-3 rounded-2xl border border-border-secondary border-l-4 px-4 py-3.5',
+        'bg-bg-secondary/95 shadow-2xl backdrop-blur-xl',
         borderColor,
-        'animate-slide-right'
       )}
       role="alert"
       aria-live="polite"
@@ -43,10 +49,12 @@ export function Toast({ notification, onClose }: ToastProps) {
       <div className="flex-shrink-0 mt-0.5">{Icon}</div>
       <div className="flex-1 min-w-0">
         {notification.title && (
-          <p className="font-medium text-text-primary">{notification.title}</p>
+          <p className="text-sm font-semibold text-text-primary leading-snug">{notification.title}</p>
         )}
         {notification.message && (
-          <p className="text-sm text-text-secondary mt-0.5">{notification.message}</p>
+          <p className="mt-1 text-xs text-text-secondary leading-relaxed break-words">
+            {notification.message}
+          </p>
         )}
         {notification.action && (
           <button
@@ -54,7 +62,7 @@ export function Toast({ notification, onClose }: ToastProps) {
               notification.action?.onClick();
               onClose(notification.id);
             }}
-            className="mt-2 text-sm font-medium text-accent-primary hover:underline"
+            className="mt-2 text-xs font-semibold text-accent-primary hover:underline"
           >
             {notification.action.label}
           </button>
@@ -62,20 +70,18 @@ export function Toast({ notification, onClose }: ToastProps) {
       </div>
       <button
         onClick={() => onClose(notification.id)}
-        className="flex-shrink-0 p-1 text-text-muted hover:text-text-primary transition-colors rounded hover:bg-bg-tertiary"
+        className="flex-shrink-0 rounded-lg p-1 text-text-muted transition-colors hover:bg-bg-tertiary hover:text-text-primary"
         aria-label="Dismiss"
       >
         <X className="w-4 h-4" />
       </button>
-    </div>
+    </motion.div>
   );
 }
 
 // ========================================
 // Toast Container
 // ========================================
-
-import { AnimatePresence } from 'framer-motion';
 
 interface ToastContainerProps {
   position?: 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left' | 'top-center' | 'bottom-center';
@@ -104,7 +110,7 @@ export function ToastContainer({
   return (
     <div
       className={cn(
-        'fixed z-toast flex flex-col',
+        'fixed z-[9999] flex flex-col w-full max-w-sm sm:max-w-md',
         POSITIONS[position],
         'pointer-events-none'
       )}

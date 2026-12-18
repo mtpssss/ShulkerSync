@@ -7,6 +7,10 @@ node_modules/
 dist/
 dist-tauri/
 build/
+out/
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
 *.msi
 *.msix
 *.exe
@@ -16,12 +20,14 @@ build/
 *.AppImage
 *.tar.gz
 *.zip
+*.nsis.zip
+*.sig
 
 # Tauri
 src-tauri/target/
 src-tauri/target*/
-src-tauri/gen/
 src-tauri/target-v*/
+src-tauri/gen/
 
 # Rust
 target/
@@ -29,6 +35,7 @@ target*/
 CACHEDIR.TAG
 *.d
 *.pdb
+**/*.rs.bk
 
 # IDE
 .vscode/
@@ -40,13 +47,17 @@ CACHEDIR.TAG
 # OS
 .DS_Store
 Thumbs.db
+Desktop.ini
 
-# Logs
+# Logs & caches
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
+.eslintcache
+.cache/
 
 # Environment
 .env
@@ -60,7 +71,3 @@ coverage/
 *.pem
 .vercel
 .netlify
-
-# Tauri upstream artifacts
-src-tauri/target/release/*.d
-src-tauri/target/release/*.pdb

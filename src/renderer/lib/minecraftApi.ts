@@ -1,5 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { GithubRepository, GithubUser, JavaInstallation, ServerConfig, ServerType } from './types';
+import type {
+  AclUpdateResult,
+  DiscordRpcStatus,
+  FriendRecord,
+  GithubDeviceFlowStart,
+  GithubDevicePollResult,
+  GithubRepository,
+  GithubUser,
+  JavaInstallation,
+  ModpackDiskModEntry,
+  ServerAclPermissions,
+  ServerConfig,
+  ServerFileEntry,
+  ServerPlayerRecord,
+  ServerType,
+  SharedServerRecord,
+  StorageRepoInitResult,
+  SystemMemoryInfo,
+  UserSocialProfile,
+} from './types';
 
 export type ModrinthSide = 'required' | 'optional' | 'unsupported';
 
@@ -48,6 +67,7 @@ export interface ModrinthModSelection {
 export interface ModpackFolderRecord {
   id: string;
   name: string;
+  description?: string | null;
   minecraftVersion: string;
   loader: string;
   loaderVersion: string;
@@ -66,6 +86,36 @@ export interface ModpackFolderRecord {
     loader?: string;
   }>;
   createdAt: string;
+}
+
+export interface ModrinthGalleryItem {
+  url: string;
+  title?: string | null;
+  description?: string | null;
+}
+
+export interface ModrinthDependencyInfo {
+  projectId: string;
+  title: string;
+  dependencyType: string;
+  iconUrl?: string | null;
+  file?: ModrinthModSelection | null;
+}
+
+export interface ModrinthProjectDetails {
+  projectId: string;
+  slug: string;
+  title: string;
+  description: string;
+  body: string;
+  iconUrl?: string | null;
+  downloads: number;
+  categories: string[];
+  clientSide: string;
+  serverSide: string;
+  gallery: ModrinthGalleryItem[];
+  versions: ModrinthProjectVersion[];
+  dependencies: ModrinthDependencyInfo[];
 }
 
 export const listModpackFolders = () =>
@@ -100,6 +150,12 @@ export interface GithubSyncResult {
   data: unknown;
 }
 
+export const setAuthMode = (guestMode: boolean) =>
+  invoke<boolean>('set_auth_mode_cmd', { guestMode });
+
+export const setServerAcl = (serverId: string, permissions: ServerAclPermissions | null) =>
+  invoke<void>('set_server_acl_cmd', { serverId, permissions });
+
 export const connectGithub = (token: string) =>
   invoke<GithubUser>('github_connect_cmd', { token });
 
@@ -111,6 +167,116 @@ export const disconnectGithub = () =>
 
 export const listGithubRepositories = () =>
   invoke<GithubRepository[]>('github_list_repositories_cmd');
+
+export const validateAndInitStorageRepo = (repositoryFullName: string) =>
+  invoke<StorageRepoInitResult>('github_validate_and_init_storage_repo_cmd', { repositoryFullName });
+
+export const loadGithubProfile = (repositoryFullName: string) =>
+  invoke<UserSocialProfile>('github_load_profile_cmd', { repositoryFullName });
+
+export const saveGithubProfile = (
+  repositoryFullName: string,
+  discordTag: string | null,
+  telegramTag: string | null,
+) =>
+  invoke<UserSocialProfile>('github_save_profile_cmd', {
+    repositoryFullName,
+    discordTag,
+    telegramTag,
+  });
+
+export const lookupGithubUser = (username: string) =>
+  invoke<FriendRecord>('github_lookup_user_cmd', { username });
+
+export const loadGithubFriends = (repositoryFullName: string) =>
+  invoke<FriendRecord[]>('github_load_friends_cmd', { repositoryFullName });
+
+export interface IncomingFriendRequest {
+  invitationId?: number | null;
+  fromUsername: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  repositoryFullName: string;
+  createdAt: string;
+}
+
+export interface MaterializedServerResult {
+  id: string;
+  serverDir: string;
+  serverJar: string;
+  synced: boolean;
+  message: string;
+}
+
+export const saveGithubFriends = (repositoryFullName: string, friends: FriendRecord[]) =>
+  invoke<FriendRecord[]>('github_save_friends_cmd', { repositoryFullName, friends });
+
+export const sendGithubFriendRequest = (repositoryFullName: string, targetUsername: string) =>
+  invoke<FriendRecord>('github_send_friend_request_cmd', { repositoryFullName, targetUsername });
+
+export const listIncomingFriendRequests = (repositoryFullName: string) =>
+  invoke<IncomingFriendRequest[]>('github_list_incoming_friend_requests_cmd', {
+    repositoryFullName,
+  });
+
+export const acceptGithubFriendRequest = (
+  repositoryFullName: string,
+  request: IncomingFriendRequest,
+) =>
+  invoke<FriendRecord[]>('github_accept_friend_request_cmd', {
+    repositoryFullName,
+    request,
+  });
+
+export const declineGithubFriendRequest = (invitationId?: number | null) =>
+  invoke<void>('github_decline_friend_request_cmd', { invitationId: invitationId ?? null });
+
+export const materializeSharedServer = (config: ServerConfig) =>
+  invoke<MaterializedServerResult>('materialize_shared_server_cmd', {
+    config,
+    sharedOwner: config.sharedOwner ?? null,
+  });
+
+export const applyModpackToServer = (packId: string, serverId: string) =>
+  invoke<number>('apply_modpack_to_server_cmd', { packId, serverId });
+
+export const updateServerFriendAcl = (params: {
+  serverRepoFullName: string;
+  serverId: string;
+  serverName: string;
+  minecraftVersion: string;
+  loader: string;
+  friendUsername: string;
+  permissions: ServerAclPermissions;
+}) =>
+  invoke<AclUpdateResult>('github_update_server_friend_acl_cmd', params);
+
+export const discoverSharedServers = () =>
+  invoke<SharedServerRecord[]>('github_discover_shared_servers_cmd');
+
+export const getSystemMemory = () =>
+  invoke<SystemMemoryInfo>('get_system_memory_cmd');
+
+export const getDiscordRpcStatus = () =>
+  invoke<DiscordRpcStatus>('discord_rpc_status_cmd');
+
+export const setDiscordRpcEnabled = (enabled: boolean) =>
+  invoke<DiscordRpcStatus>('discord_rpc_set_enabled_cmd', { enabled });
+
+export const setDiscordRpcClientId = (clientId: string) =>
+  invoke<DiscordRpcStatus>('discord_rpc_set_client_id_cmd', { clientId });
+
+export const setDiscordRpcPresence = (details: string, stateText?: string | null) =>
+  invoke<void>('discord_rpc_set_presence_cmd', { details, stateText: stateText ?? null });
+
+export const reconnectDiscordRpc = () =>
+  invoke<DiscordRpcStatus>('discord_rpc_reconnect_cmd');
+
+export const manualSyncServer = (serverId: string, direction: 'pull' | 'push') =>
+  invoke<string>('manual_sync_cmd', { serverId, direction });
+
+export const getServerGitStatus = (serverId: string) =>
+  invoke<Array<{ path: string; status: string; staged: boolean }>>('get_git_status_cmd', { serverId });
 
 export const syncGithubAppData = (
   repositoryFullName: string,
@@ -210,8 +376,58 @@ export const fetchCoreVersions = (minecraftVersion: string, loader: string) =>
 export const suggestServerDirectory = (name: string) =>
   invoke<string>('suggest_server_directory_cmd', { name });
 
-export const searchModrinthMods = (query: string, minecraftVersion: string, loader: string) =>
-  invoke<ModrinthProjectHit[]>('search_modrinth_mods_cmd', { query, minecraftVersion, loader });
+export const searchModrinthMods = (
+  query: string,
+  minecraftVersion: string,
+  loader: string,
+  options?: {
+    category?: string;
+    side?: string;
+    sort?: string;
+    offset?: number;
+    limit?: number;
+  },
+) =>
+  invoke<ModrinthProjectHit[]>('search_modrinth_mods_cmd', {
+    query,
+    minecraftVersion,
+    loader,
+    category: options?.category ?? null,
+    side: options?.side ?? null,
+    sort: options?.sort ?? null,
+    offset: options?.offset ?? 0,
+    limit: options?.limit ?? 60,
+  });
+
+export const getModrinthProjectDetails = (
+  projectId: string,
+  minecraftVersion: string,
+  loader: string,
+) =>
+  invoke<ModrinthProjectDetails>('get_modrinth_project_details_cmd', {
+    projectId,
+    minecraftVersion,
+    loader,
+  });
+
+export const updateModpackMetadata = (
+  packId: string,
+  name: string,
+  description?: string | null,
+  icon?: number[] | null,
+) =>
+  invoke<ModpackFolderRecord>('update_modpack_metadata_cmd', {
+    packId,
+    name,
+    description: description ?? null,
+    icon: icon ?? null,
+  });
+
+export const duplicateModpack = (packId: string) =>
+  invoke<ModpackFolderRecord>('duplicate_modpack_cmd', { packId });
+
+export const deleteModpack = (packId: string) =>
+  invoke<void>('delete_modpack_cmd', { packId });
 
 export const fetchModrinthProjectVersions = (
   projectId: string,
@@ -230,8 +446,8 @@ export const createServer = (
   serverIcon?: number[],
 ) => invoke<string>('create_server', { config, files, serverIcon: serverIcon ?? null });
 
-export const updateServer = (config: ServerConfig) =>
-  invoke<void>('update_server', { config });
+export const updateServer = (config: ServerConfig, serverIcon?: number[]) =>
+  invoke<void>('update_server', { config, serverIcon: serverIcon ?? null });
 
 export const deleteServer = (serverId: string) =>
   invoke<void>('delete_server', { serverId });
@@ -247,6 +463,228 @@ export const restartServer = (serverId: string) =>
 
 export const sendServerCommand = (serverId: string, command: string) =>
   invoke<void>('send_command_cmd', { serverId, command });
+
+export const openLocalFolder = (path: string) =>
+  invoke<void>('open_folder_cmd', { path });
+
+export const listServerFiles = (serverId: string, relativePath?: string) =>
+  invoke<ServerFileEntry[]>('list_server_files_cmd', {
+    serverId,
+    relativePath: relativePath ?? null,
+  });
+
+export const acceptServerEula = (serverId: string) =>
+  invoke<boolean>('accept_server_eula_cmd', { serverId });
+
+export const checkServerEula = (serverId: string) =>
+  invoke<boolean>('check_server_eula_cmd', { serverId });
+
+export const duplicateServer = (serverId: string, newName?: string) =>
+  invoke<Record<string, unknown>>('duplicate_server_cmd', {
+    serverId,
+    newName: newName ?? null,
+  });
+
+export const readServerProperties = (serverId: string) =>
+  invoke<Record<string, string>>('read_server_properties_cmd', { serverId });
+
+export const saveServerProperties = (
+  serverId: string,
+  properties: Record<string, string>,
+) => invoke<Record<string, unknown>>('save_server_properties_cmd', { serverId, properties });
+
+export const getServerPlayers = (serverId: string) =>
+  invoke<ServerPlayerRecord[]>('get_server_players_cmd', { serverId });
+
+export const inspectServerPlayer = (serverId: string, username: string) =>
+  invoke<ServerPlayerRecord>('inspect_player_cmd', { serverId, username });
+
+export type PlayerActionType =
+  | 'kick'
+  | 'ban'
+  | 'pardon'
+  | 'op'
+  | 'deop'
+  | 'heal'
+  | 'feed'
+  | 'damage'
+  | 'hunger_drain'
+  | 'gamemode'
+  | 'xp_add'
+  | 'xp_set'
+  | 'pm'
+  | 'kill'
+  | 'tp'
+  | 'effect_give'
+  | 'effect_clear'
+  | 'custom'
+  | 'clear_inventory';
+
+export const runPlayerAction = (params: {
+  serverId: string;
+  username: string;
+  action: PlayerActionType;
+  value?: string | null;
+  reason?: string | null;
+}) =>
+  invoke<string>('player_action_cmd', {
+    serverId: params.serverId,
+    username: params.username,
+    action: params.action,
+    value: params.value ?? null,
+    reason: params.reason ?? null,
+  });
+
+export const listModpackModsDisk = (packId: string) =>
+  invoke<ModpackDiskModEntry[]>('list_modpack_mods_disk_cmd', { packId });
+
+export const toggleModpackMod = (
+  packId: string,
+  fileName: string,
+  enabled: boolean,
+) => invoke<ModpackDiskModEntry[]>('toggle_modpack_mod_cmd', { packId, fileName, enabled });
+
+export const removeModpackMod = (packId: string, fileName: string) =>
+  invoke<ModpackFolderRecord>('remove_modpack_mod_cmd', { packId, fileName });
+
+export const saveModpackManifestFile = (filePath: string, content: string) =>
+  invoke<string>('save_modpack_manifest_file_cmd', { filePath, content });
+
+export interface SharedModpackShare {
+  shareId: string;
+  fromUsername: string;
+  fromAvatarUrl: string;
+  toUsername: string;
+  sharedAt: string;
+  message?: string | null;
+  manifest: Record<string, unknown>;
+  sourceRepo: string;
+}
+
+export const shareModpackWithFriend = (
+  repositoryFullName: string,
+  targetUsername: string,
+  manifest: unknown,
+  message?: string | null,
+) =>
+  invoke<SharedModpackShare>('github_share_modpack_cmd', {
+    repositoryFullName,
+    targetUsername,
+    manifest,
+    message: message ?? null,
+  });
+
+export const listIncomingSharedModpacks = (repositoryFullName: string) =>
+  invoke<SharedModpackShare[]>('github_list_incoming_shared_modpacks_cmd', {
+    repositoryFullName,
+  });
+
+export const respondSharedModpack = (
+  repositoryFullName: string,
+  shareId: string,
+  decision: 'accepted' | 'declined',
+) =>
+  invoke<void>('github_respond_shared_modpack_cmd', {
+    repositoryFullName,
+    shareId,
+    decision,
+  });
+
+export const fetchModrinthProjectIcons = (projectIds: string[]) =>
+  invoke<Record<string, string>>('fetch_modrinth_project_icons_cmd', { projectIds });
+
+export interface DuckDnsUpdateResult {
+  ok: boolean;
+  fullDomain: string;
+  publicIp?: string | null;
+  status: string;
+  upnpMessage?: string | null;
+}
+
+export const testDuckDns = (params: {
+  domain: string;
+  currentIp?: string | null;
+  token?: string | null;
+  port: number;
+  autoUpnp: boolean;
+}) =>
+  invoke<DuckDnsUpdateResult>('test_duckdns_cmd', {
+    domain: params.domain,
+    currentIp: params.currentIp ?? null,
+    token: params.token ?? null,
+    port: params.port,
+    autoUpnp: params.autoUpnp,
+  });
+
+export const startServerTunnel = (params: {
+  serverId: string;
+  mode: 'local' | 'playit' | 'duckdns';
+  domain?: string | null;
+  currentIp?: string | null;
+  token?: string | null;
+  port: number;
+  autoUpnp?: boolean;
+}) =>
+  invoke<import('./types').ServerTunnelStatus>('start_server_tunnel_cmd', {
+    serverId: params.serverId,
+    mode: params.mode,
+    domain: params.domain ?? null,
+    currentIp: params.currentIp ?? null,
+    token: params.token ?? null,
+    port: params.port,
+    autoUpnp: params.autoUpnp ?? true,
+  });
+
+export const stopServerTunnel = (serverId: string) =>
+  invoke<void>('stop_server_tunnel_cmd', { serverId });
+
+export const getServerTunnelStatuses = () =>
+  invoke<Record<string, import('./types').ServerTunnelStatus>>('get_server_tunnel_statuses_cmd');
+
+export interface AppUpdateInfo {
+  updateAvailable: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  msiDownloadUrl?: string | null;
+  msiFileName?: string | null;
+  msiSize: number;
+}
+
+export interface AppUpdateProgress {
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
+export const checkAppUpdate = () =>
+  invoke<AppUpdateInfo>('check_app_update_cmd');
+
+export const installAppUpdate = (downloadUrl: string, fileName: string) =>
+  invoke<void>('install_app_update_cmd', { downloadUrl, fileName });
+
+export const getGithubOAuthClientId = () =>
+  invoke<string | null>('github_get_oauth_client_id_cmd');
+
+export const setGithubOAuthClientId = (clientId: string | null) =>
+  invoke<string | null>('github_set_oauth_client_id_cmd', { clientId });
+
+export const startGithubDeviceFlow = (clientId?: string | null) =>
+  invoke<GithubDeviceFlowStart>('github_start_device_flow_cmd', {
+    clientId: clientId ?? null,
+  });
+
+export const pollGithubDeviceFlow = (clientId: string, deviceCode: string) =>
+  invoke<GithubDevicePollResult>('github_poll_device_flow_cmd', {
+    clientId,
+    deviceCode,
+  });
+
+export const createPrivateVaultRepo = (name: string) =>
+  invoke<StorageRepoInitResult>('github_create_private_repo_cmd', { name });
 
 export async function getLatestCompatibleMod(
   project: ModrinthProjectHit,

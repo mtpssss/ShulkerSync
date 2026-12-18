@@ -1,31 +1,26 @@
 import { useState, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   FileText,
-  Filter,
   Search,
   Download,
   Copy,
   Trash2,
   ChevronDown,
   ChevronUp,
-  Eye,
-  EyeOff,
-  Loader2,
-  AlertCircle,
-  Info,
-  AlertTriangle,
-  Bug,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { Card } from '../components/ui/Card';
+import { AsciiEmptyState } from '../components/ui/MinecraftArt';
+import { RollingNumber } from '../components/ui/RollingNumber';
 import { Button, IconButton, ToggleButton } from '../components/ui/Button';
-import { Input, Select } from '../components/ui/Input';
-import { Badge } from '../components/ui/Badge';
-import { Modal } from '../components/ui/Portal';
-import { useServersStore, useUIStore } from '../lib/store';
+import { Input } from '../components/ui/Input';
+import {
+  GlobalServerSwitcherBar,
+  useResolvedServer,
+} from '../components/minecraft/ActiveServerContext';
+import { useServersStore } from '../lib/store';
 import { useToast } from '../components/ui/Toast';
-import { formatDateTime, generateId } from '../lib/utils';
+import { formatDateTime } from '../lib/utils';
 import type { LogEntry } from '../lib/types';
 
 // ========================================
@@ -33,29 +28,46 @@ import type { LogEntry } from '../lib/types';
 // ========================================
 
 export function LogsPage() {
-  const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
-  const { servers, logs } = useServersStore();
+  const { logs } = useServersStore();
+  const { server, status, allServers, isRouteBound, selectServer } = useResolvedServer();
 
-  const server = serverId ? servers[serverId] : null;
-  const serverLogs = serverId ? logs[serverId] || [] : [];
+  const serverLogs = server ? logs[server.id] || [] : [];
 
   if (!server) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <Card variant="glass" padding="xl" className="text-center max-w-md">
-          <FileText className="w-16 h-16 text-text-muted/50 mx-auto mb-4" />
-          <h2 className="text-xl font-semibold text-text-primary mb-2">No Server Selected</h2>
-          <p className="text-text-muted mb-6">Select a server to view its logs.</p>
-          <Button variant="primary" leftIcon={<FileText className="w-4 h-4" />} asChild>
-            <navigate to="/servers">Browse Servers</navigate>
-          </Button>
-        </Card>
+      <div className="mx-auto max-w-3xl py-8">
+        <AsciiEmptyState
+          preset="creeper"
+          tag="NO SERVERS YET"
+          title="Create a server to inspect historical logs"
+          description="Filter log entries by severity, search diagnostic traces, or export full log archives."
+          action={
+            <Button variant="primary" leftIcon={<FileText className="w-4 h-4" />} onClick={() => navigate('/servers')}>
+              Go to Servers
+            </Button>
+          }
+        />
       </div>
     );
   }
 
-  return <LogsView server={server} logs={serverLogs} />;
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      {!isRouteBound && (
+        <GlobalServerSwitcherBar
+          activeServer={server}
+          status={status}
+          allServers={allServers}
+          onSelect={selectServer}
+          sectionLabel="Logs"
+        />
+      )}
+      <div className="flex-1 min-h-0">
+        <LogsView server={server} logs={serverLogs} />
+      </div>
+    </div>
+  );
 }
 
 // ========================================
@@ -115,49 +127,25 @@ function LogsView({ server, logs }: LogsViewProps) {
     URL.revokeObjectURL(url);
   };
 
-  const getLevelIcon = (level: LogEntry['level']) => {
-    switch (level) {
-      case 'error': return <AlertCircle className="w-4 h-4 text-red-400" />;
-      case 'warn': return <AlertTriangle className="w-4 h-4 text-yellow-400" />;
-      case 'debug': return <Bug className="w-4 h-4 text-blue-400" />;
-      default: return <Info className="w-4 h-4 text-gray-400" />;
-    }
-  };
-
-  const getLevelColor = (level: LogEntry['level']) => {
-    switch (level) {
-      case 'error': return 'text-red-400';
-      case 'warn': return 'text-yellow-400';
-      case 'debug': return 'text-blue-400';
-      default: return 'text-gray-300';
-    }
-  };
-
-  const getLevelBadge = (level: LogEntry['level']) => {
-    switch (level) {
-      case 'error': return 'bg-red-500/10 text-red-400 border-red-500/20';
-      case 'warn': return 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20';
-      case 'debug': return 'bg-blue-500/10 text-blue-400 border-blue-500/20';
-      default: return 'bg-gray-500/10 text-gray-400 border-gray-500/20';
-    }
-  };
-
   return (
-    <div className="h-full flex flex-col">
+    <div className="glass h-full flex flex-col overflow-hidden rounded-2xl">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 p-4 border-b border-border-primary bg-bg-secondary/50">
-        <div className="flex items-center gap-4">
-          <div className="w-10 h-10 rounded-xl bg-accent-primary/10 flex items-center justify-center">
-            <FileText className="w-5 h-5 text-accent-primary" />
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 px-5 py-4 border-b border-border-primary">
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-xl border border-border-secondary bg-bg-tertiary/75 flex items-center justify-center">
+            <FileText className="w-5 h-5 text-text-primary" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-text-primary">{server.name}</h1>
-            <p className="text-sm text-text-muted">{logs.length} total entries • {filteredLogs.length} filtered</p>
+            <h1 className="text-lg font-semibold text-text-primary">{server.name}</h1>
+            <p className="font-mono text-xs text-text-muted tabular-nums">
+              <RollingNumber value={logs.length} suffix=" total" /> •{' '}
+              <RollingNumber value={filteredLogs.length} suffix=" visible" />
+            </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 border border-border-primary rounded-xl overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex h-10 items-center gap-1 rounded-xl border border-border-primary bg-bg-tertiary/55 p-1">
             {(['all', 'info', 'warn', 'error', 'debug'] as const).map(f => (
               <ToggleButton
                 key={f}
@@ -165,10 +153,7 @@ function LogsView({ server, logs }: LogsViewProps) {
                 onChange={(v) => v && setFilter(f)}
                 variant="ghost"
                 size="sm"
-                className={cn(
-                  'text-xs',
-                  filter === f && f !== 'all' && getLevelBadge(f).replace('bg-', 'data-[pressed=true]:bg-')
-                )}
+                className="h-8 px-2.5 text-xs"
               >
                 {f.charAt(0).toUpperCase() + f.slice(1)}
               </ToggleButton>
@@ -176,11 +161,12 @@ function LogsView({ server, logs }: LogsViewProps) {
           </div>
 
           <Input
-            placeholder="Search logs..."
+            placeholder="Search logs…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             leftIcon={<Search className="w-4 h-4" />}
-            className="w-64"
+            fullWidth={false}
+            className="w-56"
           />
 
           <div className="flex items-center gap-1 border border-border-primary rounded-xl overflow-hidden">
@@ -295,15 +281,6 @@ function LogEntryRow({ log, showTimestamps, wrapLines, expanded, onToggleExpand 
       case 'warn': return 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20';
       case 'debug': return 'bg-blue-500/10 text-blue-400 border-blue-500/20';
       default: return 'bg-gray-500/10 text-gray-400 border-gray-500/20';
-    }
-  };
-
-  const getLevelIcon = (level: LogEntry['level']) => {
-    switch (level) {
-      case 'error': return '❌';
-      case 'warn': return '⚠️';
-      case 'debug': return '🔍';
-      default: return 'ℹ️';
     }
   };
 

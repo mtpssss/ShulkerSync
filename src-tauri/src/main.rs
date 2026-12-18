@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discord_rpc;
+mod github_social;
+mod server_extras;
+mod tunnel;
+
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,12 +15,17 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Local};
 use dirs;
+use discord_rpc::{format_minecraft_time, now_unix, DiscordRpcActivity, DiscordRpcManager, DiscordRpcStatus};
 use git2::{Repository, Signature, PushOptions, RemoteCallbacks, Cred, FetchOptions, MergeOptions, build::CheckoutBuilder, RepositoryInitOptions};
-use notify::{Watcher, RecursiveMode, EventKind, event::CreateKind, event::RemoveKind, event::ModifyKind, event::MetadataKind};
+use github_social::{
+    check_server_acl, ensure_cloud_allowed, AclUpdateResult, FriendRecord, ServerAclPermissions,
+    SharedServerRecord, StorageRepoInitResult, UserSocialProfile,
+};
+use notify::{Watcher, RecursiveMode, EventKind};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, System};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use tauri_plugin_shell::ShellExt;
 use tokio::process::Command as TokioCommand;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -384,6 +393,12 @@ pub struct ServerStatus {
     pub motd: String,
     pub tps: Option<f32>,
     pub start_time: Option<DateTime<Local>>,
+    #[serde(default)]
+    pub last_exit_code: Option<i32>,
+    #[serde(default)]
+    pub crash_reason: Option<String>,
+    #[serde(default)]
+    pub crash_details: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -537,10 +552,15 @@ struct ModrinthSearchHit {
 #[serde(rename_all = "camelCase")]
 pub struct ModrinthProjectVersion {
     pub id: String,
+    #[serde(default, alias = "version_number")]
     pub version_number: String,
+    #[serde(default, alias = "version_type")]
     pub version_type: String,
+    #[serde(default, alias = "game_versions")]
     pub game_versions: Vec<String>,
+    #[serde(default)]
     pub loaders: Vec<String>,
+    #[serde(default)]
     pub files: Vec<ModrinthFile>,
 }
 
@@ -548,7 +568,9 @@ pub struct ModrinthProjectVersion {
 #[serde(rename_all = "camelCase")]
 pub struct ModrinthFile {
     pub url: String,
+    #[serde(alias = "filename", alias = "file_name")]
     pub file_name: String,
+    #[serde(default)]
     pub size: u64,
     #[serde(default)]
     pub primary: bool,
@@ -574,26 +596,36 @@ pub struct ModrinthDownloadFile {
 pub struct ModpackFolderRecord {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub minecraft_version: String,
     pub loader: String,
+    #[serde(default)]
     pub loader_version: String,
+    #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
     pub mods: Vec<ModpackModRecord>,
+    #[serde(default = "Local::now")]
     pub created_at: DateTime<Local>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ModpackModRecord {
+    #[serde(default)]
     pub project_id: String,
     pub title: String,
+    #[serde(default)]
     pub version_id: String,
+    #[serde(default)]
     pub version_number: String,
     pub file_name: String,
     #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub size: u64,
     #[serde(default)]
     pub client_side: String,
@@ -709,6 +741,13 @@ pub struct AppState {
     pub sync_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub file_watchers: Arc<Mutex<HashMap<String, notify::RecommendedWatcher>>>,
     pub metrics_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub guest_mode: Arc<Mutex<bool>>,
+    pub server_acls: Arc<Mutex<HashMap<String, ServerAclPermissions>>>,
+    pub discord_rpc: DiscordRpcManager,
+    pub tunnel_manager: tunnel::TunnelManager,
+    pub recent_output: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    pub live_players: Arc<Mutex<HashMap<String, HashMap<String, server_extras::LivePlayerRuntime>>>>,
+    pub github_token: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for AppState {
@@ -721,6 +760,13 @@ impl Default for AppState {
             sync_handles: Arc::new(Mutex::new(HashMap::new())),
             file_watchers: Arc::new(Mutex::new(HashMap::new())),
             metrics_handles: Arc::new(Mutex::new(HashMap::new())),
+            guest_mode: Arc::new(Mutex::new(false)),
+            server_acls: Arc::new(Mutex::new(HashMap::new())),
+            discord_rpc: DiscordRpcManager::default(),
+            tunnel_manager: tunnel::TunnelManager::default(),
+            recent_output: Arc::new(Mutex::new(HashMap::new())),
+            live_players: Arc::new(Mutex::new(HashMap::new())),
+            github_token: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -730,32 +776,120 @@ impl Default for AppState {
 pub struct GitManager;
 
 impl GitManager {
-    pub fn init_repo(path: &Path, remote_url: Option<&str>) -> Result<Repository> {
-        let mut opts = RepositoryInitOptions::new();
-        opts.bare(false);
-        let repo = Repository::init_opts(path, &opts)
-            .with_context(|| format!("Failed to init git repo at {:?}", path))?;
+    pub fn ensure_gitignore(path: &Path, ignored_paths: &[String]) -> Result<()> {
+        let gitignore_path = path.join(".gitignore");
+        let mut content = if gitignore_path.exists() {
+            std::fs::read_to_string(&gitignore_path).unwrap_or_default()
+        } else {
+            GITIGNORE_TEMPLATE.to_string()
+        };
 
-        if let Some(url) = remote_url {
-            repo.remote("origin", url)
-                .with_context(|| format!("Failed to add remote origin: {}", url))?;
+        let mut existing_lines: std::collections::HashSet<String> = content
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        let mandatory_ignores = [
+            "server.jar",
+            "libraries/",
+            "versions/",
+            "cache/",
+            "bundler/",
+            ".shulkersync.pid",
+            "session.lock",
+        ];
+
+        let mut appended = false;
+        for entry in mandatory_ignores
+            .iter()
+            .copied()
+            .chain(ignored_paths.iter().map(|s| s.as_str()))
+        {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || existing_lines.contains(trimmed) {
+                continue;
+            }
+            if !content.ends_with('\n') && !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(trimmed);
+            content.push('\n');
+            existing_lines.insert(trimmed.to_string());
+            appended = true;
         }
 
-        if repo.head().is_err() {
-            Self::create_initial_commit(&repo, path)?;
+        if !gitignore_path.exists() || appended {
+            std::fs::write(&gitignore_path, content)
+                .with_context(|| format!("Failed to write .gitignore at {:?}", gitignore_path))?;
+        }
+        Ok(())
+    }
+
+    pub fn ensure_repo(
+        path: &Path,
+        remote_url: Option<&str>,
+        branch: &str,
+        ignored_paths: &[String],
+    ) -> Result<Repository> {
+        if !path.exists() {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("Failed to create server directory {:?}", path))?;
+        }
+        let target_branch = if branch.trim().is_empty() { "main" } else { branch.trim() };
+
+        let repo = if path.join(".git").exists() {
+            Repository::open(path)
+                .with_context(|| format!("Failed to open git repository at {:?}", path))?
+        } else {
+            let mut opts = RepositoryInitOptions::new();
+            opts.bare(false);
+            opts.initial_head(target_branch);
+            Repository::init_opts(path, &opts)
+                .with_context(|| format!("Failed to initialize git repository at {:?}", path))?
+        };
+
+        Self::ensure_gitignore(path, ignored_paths)?;
+
+        if let Some(url) = remote_url.map(str::trim).filter(|u| !u.is_empty()) {
+            match repo.find_remote("origin") {
+                Ok(existing) => {
+                    if existing.url() != Some(url) {
+                        repo.remote_set_url("origin", url)
+                            .with_context(|| format!("Failed to update remote origin URL: {}", url))?;
+                    }
+                }
+                Err(_) => {
+                    repo.remote("origin", url)
+                        .with_context(|| format!("Failed to add remote origin: {}", url))?;
+                }
+            }
+        }
+
+        if let Ok(mut cfg) = repo.config() {
+            let _ = cfg.set_str(&format!("branch.{}.remote", target_branch), "origin");
+            let _ = cfg.set_str(
+                &format!("branch.{}.merge", target_branch),
+                &format!("refs/heads/{}", target_branch),
+            );
         }
 
         Ok(repo)
     }
 
-    fn create_initial_commit(repo: &Repository, path: &Path) -> Result<()> {
-        let mut index = repo.index()?;
-        let signature = Signature::now("Minecraft Server Launcher", "launcher@local")?;
-        
-        let gitignore_path = path.join(".gitignore");
-        if !gitignore_path.exists() {
-            std::fs::write(&gitignore_path, GITIGNORE_TEMPLATE)?;
+    pub fn init_repo(path: &Path, remote_url: Option<&str>) -> Result<Repository> {
+        let repo = Self::ensure_repo(path, remote_url, "main", &[])?;
+        if repo.head().is_err() {
+            Self::create_initial_commit(&repo, path, "main")?;
         }
+        Ok(repo)
+    }
+
+    fn create_initial_commit(repo: &Repository, path: &Path, branch: &str) -> Result<()> {
+        let mut index = repo.index()?;
+        let signature = Signature::now("ShulkerSync", "sync@shulkersync.local")?;
+
+        Self::ensure_gitignore(path, &[])?;
         index.add_path(Path::new(".gitignore"))?;
 
         let props_path = path.join("server.properties");
@@ -766,73 +900,222 @@ impl GitManager {
         index.write()?;
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
+        let refname = format!("refs/heads/{}", branch);
 
         repo.commit(
-            Some("HEAD"),
+            Some(&refname),
             &signature,
             &signature,
             "Initial commit: Minecraft server setup",
             &tree,
             &[],
         )?;
+        let _ = repo.set_head(&refname);
 
         Ok(())
     }
 
-    pub fn pull(repo: &Repository, credentials: Option<&GitCredentials>, branch: &str) -> Result<()> {
-        let mut remote = repo.find_remote("origin")?;
-        
+    pub fn pull(repo: &Repository, credentials: Option<&GitCredentials>, branch: &str) -> Result<String> {
+        let target_branch = if branch.trim().is_empty() { "main" } else { branch.trim() };
+        let mut remote = repo
+            .find_remote("origin")
+            .context("No 'origin' remote configured for this server repository")?;
+
         let mut callbacks = RemoteCallbacks::new();
-        if let Some(creds) = credentials {
+        if let Some(creds) = credentials.cloned() {
+            let mut attempts = 0u8;
             callbacks.credentials(move |_url, _username, _allowed| {
+                attempts += 1;
+                if attempts > 2 {
+                    return Err(git2::Error::from_str(
+                        "GitHub authentication failed. Please reconnect your GitHub account in Settings.",
+                    ));
+                }
                 Cred::userpass_plaintext(&creds.username, &creds.token)
             });
         }
 
         let mut fetch_opts = FetchOptions::new();
         fetch_opts.remote_callbacks(callbacks);
-        fetch_opts.download_tags(git2::AutotagOption::All);
+        fetch_opts.download_tags(git2::AutotagOption::Auto);
 
-        remote.fetch(&[branch], Some(&mut fetch_opts), None)?;
+        if let Err(err) = remote.fetch(&[target_branch], Some(&mut fetch_opts), None) {
+            let msg = err.message().to_lowercase();
+            if err.code() == git2::ErrorCode::NotFound
+                || msg.contains("cannot find remote ref")
+                || msg.contains("couldn't find remote ref")
+                || msg.contains("reference not found")
+                || msg.contains("no matching refs")
+                || msg.contains("remote ref")
+            {
+                return Ok(format!(
+                    "Remote branch '{}' does not exist yet — ready for initial push.",
+                    target_branch
+                ));
+            }
+            return Err(anyhow::anyhow!("Fetch failed: {}", err.message()));
+        }
 
-        let fetch_head = repo.find_reference("FETCH_HEAD")?;
+        let fetch_head = match repo.find_reference("FETCH_HEAD") {
+            Ok(reference) => reference,
+            Err(_) => {
+                return Ok(format!(
+                    "Remote repository has no commits on '{}' yet — ready for initial push.",
+                    target_branch
+                ));
+            }
+        };
         let fetch_commit = repo.reference_to_annotated_commit(&fetch_head)?;
+        let (analysis, _pref) = repo.merge_analysis(&[&fetch_commit])?;
 
-        let mut merge_opts = MergeOptions::new();
-        let mut checkout_opts = CheckoutBuilder::new();
-        checkout_opts.force();
-        repo.merge(
-            &[&fetch_commit],
-            Some(&mut merge_opts),
-            Some(&mut checkout_opts),
-        )?;
+        if analysis.is_up_to_date() {
+            return Ok(format!("Already up to date with origin/{}.", target_branch));
+        }
 
-        Ok(())
+        let refname = format!("refs/heads/{}", target_branch);
+        if analysis.is_unborn() {
+            repo.reference(
+                &refname,
+                fetch_commit.id(),
+                true,
+                "ShulkerSync initial pull",
+            )?;
+            repo.set_head(&refname)?;
+            let mut checkout_opts = CheckoutBuilder::new();
+            checkout_opts.force();
+            repo.checkout_head(Some(&mut checkout_opts))?;
+            return Ok(format!("Pulled initial branch '{}' from origin.", target_branch));
+        }
+
+        if analysis.is_fast_forward() {
+            match repo.find_reference(&refname) {
+                Ok(mut reference) => {
+                    reference.set_target(fetch_commit.id(), "ShulkerSync fast-forward pull")?;
+                }
+                Err(_) => {
+                    repo.reference(&refname, fetch_commit.id(), true, "ShulkerSync fast-forward pull")?;
+                }
+            }
+            repo.set_head(&refname)?;
+            let mut checkout_opts = CheckoutBuilder::new();
+            checkout_opts.force();
+            repo.checkout_head(Some(&mut checkout_opts))?;
+            return Ok(format!("Fast-forwarded '{}' to latest remote commit.", target_branch));
+        }
+
+        if analysis.is_normal() {
+            let head_commit = repo.head()?.peel_to_commit()?;
+            let remote_commit = repo.find_commit(fetch_commit.id())?;
+            let mut merge_opts = MergeOptions::new();
+            let mut checkout_opts = CheckoutBuilder::new();
+            checkout_opts.allow_conflicts(true);
+            checkout_opts.force();
+            let merge_res = repo.merge(&[&fetch_commit], Some(&mut merge_opts), Some(&mut checkout_opts));
+
+            let has_conflicts = merge_res.is_err()
+                || repo.index().map(|idx| idx.has_conflicts()).unwrap_or(true);
+
+            if has_conflicts {
+                // Binary world files (level.dat / region/*.mca) or unrelated initial commits cannot be 3-way merged;
+                // cleanly sync working tree to latest origin/<branch> so Pull always succeeds reliably.
+                let _ = repo.cleanup_state();
+                repo.reference(
+                    &refname,
+                    remote_commit.id(),
+                    true,
+                    "ShulkerSync sync to remote branch",
+                )?;
+                repo.set_head(&refname)?;
+                let mut reset_checkout = CheckoutBuilder::new();
+                reset_checkout.force();
+                repo.reset(
+                    remote_commit.as_object(),
+                    git2::ResetType::Hard,
+                    Some(&mut reset_checkout),
+                )?;
+                return Ok(format!(
+                    "Synced local server files to latest origin/{}.",
+                    target_branch
+                ));
+            }
+
+            let mut index = repo.index()?;
+            let tree_id = index.write_tree_to(repo)?;
+            let tree = repo.find_tree(tree_id)?;
+            let signature = Signature::now("ShulkerSync", "sync@shulkersync.local")?;
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                &format!("Merge origin/{}", target_branch),
+                &tree,
+                &[&head_commit, &remote_commit],
+            )?;
+            let _ = repo.cleanup_state();
+            return Ok(format!("Merged latest changes from origin/{}.", target_branch));
+        }
+
+        Ok(format!("Synced with origin/{}.", target_branch))
     }
 
-    pub fn push(repo: &Repository, credentials: Option<&GitCredentials>, branch: &str, message: &str) -> Result<()> {
-        let mut remote = repo.find_remote("origin")?;
+    pub fn push(
+        repo: &Repository,
+        credentials: Option<&GitCredentials>,
+        branch: &str,
+        message: &str,
+    ) -> Result<String> {
+        let target_branch = if branch.trim().is_empty() { "main" } else { branch.trim() };
+        let refname = format!("refs/heads/{}", target_branch);
+        let mut remote = repo
+            .find_remote("origin")
+            .context("No 'origin' remote configured for this server repository")?;
 
         let mut index = repo.index()?;
         index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
+        index.update_all(["*"].iter(), None)?;
         index.write()?;
 
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
-        let parent_commit = repo.head()?.peel_to_commit()?;
-        let signature = Signature::now("Minecraft Server Launcher", "launcher@local")?;
+        let signature = Signature::now("ShulkerSync", "sync@shulkersync.local")?;
 
-        let commit_id = repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            message,
-            &tree,
-            &[&parent_commit],
-        )?;
+        let created_commit = match repo.head().ok().and_then(|h| h.peel_to_commit().ok()) {
+            None => {
+                repo.commit(
+                    Some(&refname),
+                    &signature,
+                    &signature,
+                    message,
+                    &tree,
+                    &[],
+                )?;
+                repo.set_head(&refname)?;
+                true
+            }
+            Some(parent_commit) => {
+                // Ensure the target branch ref points at HEAD before committing/pushing
+                if repo.find_reference(&refname).is_err() {
+                    repo.reference(&refname, parent_commit.id(), true, "Align target branch")?;
+                }
+                repo.set_head(&refname)?;
+                if parent_commit.tree_id() != tree_id {
+                    repo.commit(
+                        Some(&refname),
+                        &signature,
+                        &signature,
+                        message,
+                        &tree,
+                        &[&parent_commit],
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
 
         let mut callbacks = RemoteCallbacks::new();
-        if let Some(creds) = credentials {
+        if let Some(creds) = credentials.cloned() {
             callbacks.credentials(move |_url, _username, _allowed| {
                 Cred::userpass_plaintext(&creds.username, &creds.token)
             });
@@ -841,16 +1124,28 @@ impl GitManager {
         let mut push_opts = PushOptions::new();
         push_opts.remote_callbacks(callbacks);
 
-        remote.push(&[&format!("refs/heads/{}:refs/heads/{}", branch, branch)], Some(&mut push_opts))?;
+        remote
+            .push(&[&format!("{}:{}", refname, refname)], Some(&mut push_opts))
+            .map_err(|err| anyhow::anyhow!("Push failed: {}", err.message()))?;
 
-        Ok(())
+        if let Ok(mut cfg) = repo.config() {
+            let _ = cfg.set_str(&format!("branch.{}.remote", target_branch), "origin");
+            let _ = cfg.set_str(&format!("branch.{}.merge", target_branch), &refname);
+        }
+
+        if created_commit {
+            Ok(format!("Committed and pushed changes to origin/{}.", target_branch))
+        } else {
+            Ok(format!("Pushed '{}' to origin (working tree clean).", target_branch))
+        }
     }
 
     pub fn has_changes(repo: &Repository) -> Result<bool> {
         let mut status_opts = git2::StatusOptions::new();
         status_opts.include_untracked(true);
         status_opts.recurse_untracked_dirs(true);
-        
+        status_opts.exclude_submodules(true);
+
         let statuses = repo.statuses(Some(&mut status_opts))?;
         Ok(!statuses.is_empty())
     }
@@ -859,14 +1154,21 @@ impl GitManager {
         let mut status_opts = git2::StatusOptions::new();
         status_opts.include_untracked(true);
         status_opts.recurse_untracked_dirs(true);
-        
+        status_opts.exclude_submodules(true);
+
         let statuses = repo.statuses(Some(&mut status_opts))?;
         let mut result = Vec::new();
 
         for entry in statuses.iter() {
             let path = entry.path().unwrap_or("").to_string();
             let status = entry.status();
-            let staged = status.intersects(git2::Status::INDEX_NEW | git2::Status::INDEX_MODIFIED | git2::Status::INDEX_DELETED | git2::Status::INDEX_RENAMED | git2::Status::INDEX_TYPECHANGE);
+            let staged = status.intersects(
+                git2::Status::INDEX_NEW
+                    | git2::Status::INDEX_MODIFIED
+                    | git2::Status::INDEX_DELETED
+                    | git2::Status::INDEX_RENAMED
+                    | git2::Status::INDEX_TYPECHANGE,
+            );
             result.push(GitFileStatus {
                 path,
                 status: format!("{:?}", status),
@@ -878,18 +1180,27 @@ impl GitManager {
     }
 }
 
-const GITIGNORE_TEMPLATE: &str = r#"# Minecraft Server
+const GITIGNORE_TEMPLATE: &str = r#"# Minecraft Server binaries & runtime caches (re-downloaded automatically)
+server.jar
+libraries/
+versions/
+cache/
+bundler/
+
+# Logs & crashes
 logs/*
 *.log
 crash-reports/*
 dumps/*
 
-# World backups (keep latest)
+# World backups (keep latest locally)
 backups/*
 
-# Runtime
+# Runtime & locks
 *.pid
+.shulkersync.pid
 *.lock
+session.lock
 
 # IDE
 .vscode/
@@ -926,55 +1237,162 @@ impl ServerManager {
         }
 
         Self::update_status(&state, &server_id, ServerState::Starting, None).await;
-
-        if config.git_auto_sync && config.git_repo_url.is_some() {
-            Self::update_status(&state, &server_id, ServerState::Syncing, None).await;
-            if let Err(e) = GitSync::sync_before_start(&app, &state, &config).await {
-                Self::emit_log(&app, &server_id, LogLevel::Error, &format!("Pre-start sync failed: {}", e));
+        {
+            state.recent_output.lock().unwrap().insert(server_id.clone(), Vec::new());
+            if let Some(status) = state.statuses.lock().unwrap().get_mut(&server_id) {
+                status.last_exit_code = None;
+                status.crash_reason = None;
+                status.crash_details = None;
             }
+            if let Some(players) = state.live_players.lock().unwrap().get_mut(&server_id) {
+                for p in players.values_mut() {
+                    p.online = false;
+                }
+            }
+        }
+
+        let mut config = config;
+        let is_guest = *state.guest_mode.lock().unwrap();
+        let has_git_repo = config
+            .git_repo_url
+            .as_deref()
+            .map(str::trim)
+            .map(|u| !u.is_empty())
+            .unwrap_or(false);
+        if !is_guest && has_git_repo {
+            Self::update_status(&state, &server_id, ServerState::Syncing, None).await;
+            Self::emit_launch_progress(
+                &app,
+                &server_id,
+                "checking_updates",
+                22,
+                "Checking remote repository for world, mods & settings updates…",
+            );
+            match GitSync::sync_before_start(&app, &state, &config).await {
+                Ok(msg) => {
+                    Self::emit_log(&app, &server_id, LogLevel::Info, &format!("Pre-start sync: {}", msg));
+                    Self::emit_launch_progress(&app, &server_id, "synced", 58, &msg);
+                    // Reload config in case server-manifest.json updated name/settings/icon
+                    if let Some(refreshed) = state.servers.lock().unwrap().get(&server_id).cloned() {
+                        config = refreshed;
+                    }
+                }
+                Err(e) => {
+                    Self::emit_log(&app, &server_id, LogLevel::Error, &format!("Pre-start sync failed: {}", e));
+                }
+            }
+            Self::update_status(&state, &server_id, ServerState::Starting, None).await;
+        } else {
+            Self::emit_launch_progress(&app, &server_id, "preparing", 35, "Preparing server environment…");
         }
 
         let server_dir = PathBuf::from(&config.server_dir);
         if !server_dir.exists() {
-            std::fs::create_dir_all(&server_dir)?;
+            if let Err(err) = std::fs::create_dir_all(&server_dir) {
+                let reason = format!("Could not create server directory {}: {}", server_dir.display(), err);
+                Self::record_startup_failure(&app, &state, &server_id, &reason).await;
+                return Err(anyhow::anyhow!(reason));
+            }
         }
+        if let Err(err) = server_extras::ensure_eula_accepted(&server_dir) {
+            Self::record_startup_failure(&app, &state, &server_id, &err).await;
+            return Err(anyhow::anyhow!(err));
+        }
+
         if config.server_launch_args.is_empty()
             && !server_dir.join(&config.server_jar).is_file()
         {
-            return Err(anyhow::anyhow!(
+            let reason = format!(
                 "Server JAR '{}' was not found in {}",
                 config.server_jar,
                 server_dir.display()
-            ));
+            );
+            Self::record_startup_failure(&app, &state, &server_id, &reason).await;
+            return Err(anyhow::anyhow!(reason));
         }
 
-        let java_cmd = config.java_path.as_deref().unwrap_or("java");
+        if let Some(orphan_pid) = server_extras::cleanup_orphaned_server_pid(&server_dir) {
+            Self::emit_log(
+                &app,
+                &server_id,
+                LogLevel::Warn,
+                &format!(
+                    "Terminated orphaned Java server process (PID {}) that was holding world/session.lock.",
+                    orphan_pid
+                ),
+            );
+        }
+
+        let (java_cmd, java_note) = server_extras::resolve_java_for_server(&config).await;
+        Self::emit_log(&app, &server_id, LogLevel::Info, &java_note);
+
+        let mut mem_min = server_extras::normalize_jvm_memory_arg(&config.memory_min, "1G");
+        let mem_max = server_extras::normalize_jvm_memory_arg(&config.memory_max, "2G");
+        if let (Some(min_mb), Some(max_mb)) = (
+            server_extras::parse_memory_mb(&mem_min),
+            server_extras::parse_memory_mb(&mem_max),
+        ) {
+            if min_mb > max_mb {
+                mem_min = mem_max.clone();
+            }
+        }
 
         let mut args = vec![
-            format!("-Xms{}", config.memory_min),
-            format!("-Xmx{}", config.memory_max),
+            format!("-Xms{}", mem_min),
+            format!("-Xmx{}", mem_max),
         ];
         args.extend(config.jvm_args.clone());
         if config.server_launch_args.is_empty() {
             args.extend(["-jar".to_string(), config.server_jar.clone()]);
         } else {
-            args.extend(config.server_launch_args.clone());
+            if config.server_launch_args.iter().any(|a| a == "@user_jvm_args.txt")
+                && !server_dir.join("user_jvm_args.txt").exists()
+            {
+                let _ = std::fs::write(
+                    server_dir.join("user_jvm_args.txt"),
+                    "# ShulkerSync JVM launch arguments\n",
+                );
+            }
+            for raw_arg in &config.server_launch_args {
+                if cfg!(target_os = "windows") && raw_arg.ends_with("/unix_args.txt") {
+                    let win_candidate = raw_arg.replace("/unix_args.txt", "/win_args.txt");
+                    let rel = win_candidate.trim_start_matches('@');
+                    if server_dir.join(rel).is_file() {
+                        args.push(win_candidate);
+                        continue;
+                    }
+                }
+                args.push(raw_arg.clone());
+            }
         }
         args.push("nogui".to_string());
 
+        Self::emit_launch_progress(&app, &server_id, "launching", 82, "Starting Minecraft JVM process…");
         Self::emit_log(&app, &server_id, LogLevel::Info, &format!("Starting server with: {} {}", java_cmd, args.join(" ")));
 
-        let mut child = TokioCommand::new(java_cmd)
-            .args(&args)
+        let mut cmd = TokioCommand::new(&java_cmd);
+        cmd.args(&args)
             .current_dir(&server_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("Failed to start server process: {} {}", java_cmd, args.join(" ")))?;
+            .kill_on_drop(true);
+        server_extras::apply_no_window_tokio(&mut cmd);
+
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let reason = format!(
+                    "Failed to spawn Java process ({}): {}. Verify Java installation in the 'Java & RAM' tab.",
+                    java_cmd, err
+                );
+                Self::record_startup_failure(&app, &state, &server_id, &reason).await;
+                return Err(anyhow::anyhow!(reason));
+            }
+        };
 
         let pid = child.id().unwrap_or(0);
+        server_extras::write_server_pid_file(&server_dir, pid);
 
         {
             let mut processes = state.processes.lock().await;
@@ -983,11 +1401,23 @@ impl ServerManager {
 
         Self::update_status(&state, &server_id, ServerState::Running, Some(pid)).await;
         Self::update_start_time(&state, &server_id).await;
+        Self::emit_launch_progress(&app, &server_id, "ready", 100, "Server process launched.");
+
+        state.discord_rpc.update_activity(DiscordRpcActivity {
+            server_id: server_id.clone(),
+            server_name: config.name.clone(),
+            mc_version: config.version.clone(),
+            players_online: 0,
+            max_players: config.max_players,
+            world_time: "Day 1 · 06:00 (Day)".to_string(),
+            started_at_unix: now_unix(),
+        });
 
         Self::start_log_reader(app.clone(), state.clone(), server_id.clone()).await;
         Self::monitor_server_process(app.clone(), state.inner().clone(), server_id.clone());
 
-        if config.git_auto_sync && config.git_repo_url.is_some() {
+        let is_guest = *state.guest_mode.lock().unwrap();
+        if !is_guest && config.git_auto_sync && config.git_repo_url.is_some() {
             GitSync::start_auto_sync(app.clone(), state.clone(), server_id.clone(), config.git_sync_interval_secs).await;
         }
 
@@ -1032,13 +1462,19 @@ impl ServerManager {
 
         let child = state.processes.lock().await.remove(&server_id);
         if let Some(mut child) = child {
-            if let Some(stdin) = child.stdin.as_mut() {
+            if let Some(mut stdin) = child.stdin.take() {
                 use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(b"stop\n").await;
+                let stop_cmd: &[u8] = if cfg!(target_os = "windows") {
+                    b"stop\r\n"
+                } else {
+                    b"stop\n"
+                };
+                let _ = stdin.write_all(stop_cmd).await;
                 let _ = stdin.flush().await;
+                drop(stdin);
             }
 
-            let timeout = Duration::from_secs(30);
+            let timeout = Duration::from_secs(12);
             match tokio::time::timeout(timeout, child.wait()).await {
                 Ok(Ok(status)) => {
                     Self::emit_log(&app, &server_id, LogLevel::Info, &format!("Server stopped with status: {}", status));
@@ -1047,9 +1483,9 @@ impl ServerManager {
                     Self::emit_log(&app, &server_id, LogLevel::Error, &format!("Error waiting for server: {}", e));
                 }
                 Err(_) => {
-                    Self::emit_log(&app, &server_id, LogLevel::Warn, "Server didn't stop gracefully, killing...");
+                    Self::emit_log(&app, &server_id, LogLevel::Warn, "Server didn't stop within 12s, forcing termination...");
                     let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
                 }
             }
         }
@@ -1059,16 +1495,54 @@ impl ServerManager {
             servers.get(&server_id).cloned()
         };
 
+        if let Some(ref config) = config {
+            server_extras::remove_server_pid_file(Path::new(&config.server_dir));
+        }
+
+        if let Some(players) = state.live_players.lock().unwrap().get_mut(&server_id) {
+            for p in players.values_mut() {
+                p.online = false;
+            }
+        }
+        state.discord_rpc.clear_for_server(&server_id);
+        Self::update_status(&state, &server_id, ServerState::Stopped, None).await;
+        let _ = app.emit("server-state", serde_json::json!({
+            "serverId": server_id,
+            "state": "stopped",
+        }));
+
+        // Always run automatic post-stop Git sync in background when a repo is linked (and sync-on-stop is enabled)
+        let is_guest = *state.guest_mode.lock().unwrap();
         if let Some(config) = config {
-            if config.git_auto_sync && config.git_repo_url.is_some() {
-                Self::update_status(&state, &server_id, ServerState::Syncing, None).await;
-                if let Err(e) = GitSync::sync_after_stop(&app, &state, &config).await {
-                    Self::emit_log(&app, &server_id, LogLevel::Error, &format!("Post-stop sync failed: {}", e));
-                }
+            let has_repo = config
+                .git_repo_url
+                .as_deref()
+                .map(str::trim)
+                .map(|u| !u.is_empty())
+                .unwrap_or(false);
+            if !is_guest && config.git_sync_on_stop && has_repo {
+                let app_bg = app.clone();
+                let state_bg = state.inner().clone();
+                let sid_bg = server_id.clone();
+                tokio::spawn(async move {
+                    ServerManager::emit_log(
+                        &app_bg,
+                        &sid_bg,
+                        LogLevel::Info,
+                        "Auto-syncing world, mods, players & settings to GitHub after shutdown…",
+                    );
+                    if let Err(e) = GitSync::sync_after_stop_inner(&app_bg, &state_bg, &config).await {
+                        ServerManager::emit_log(
+                            &app_bg,
+                            &sid_bg,
+                            LogLevel::Error,
+                            &format!("Post-stop sync failed: {}", e),
+                        );
+                    }
+                });
             }
         }
 
-        Self::update_status(&state, &server_id, ServerState::Stopped, None).await;
         Ok(())
     }
 
@@ -1116,23 +1590,80 @@ impl ServerManager {
                 .map(|child| (child.stdout.take(), child.stderr.take()))
                 .unwrap_or((None, None))
         };
+        let state_inner = state.inner().clone();
         if let Some(stdout) = stdout {
-            tokio::spawn(Self::stream_output(app.clone(), server_id.clone(), stdout));
+            tokio::spawn(Self::stream_output(app.clone(), state_inner.clone(), server_id.clone(), stdout));
         }
         if let Some(stderr) = stderr {
-            tokio::spawn(Self::stream_output(app, server_id, stderr));
+            tokio::spawn(Self::stream_output(app, state_inner, server_id, stderr));
         }
     }
 
-    async fn stream_output<R>(app: AppHandle, server_id: String, output: R)
+    async fn stream_output<R>(app: AppHandle, state: AppState, server_id: String, output: R)
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut lines = BufReader::new(output).lines();
+        let players_list_re = regex::Regex::new(r"There are (\d+) of a max of (\d+) players online").ok();
+        let time_re = regex::Regex::new(r"The time is (\d+)").ok();
+
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    {
+                        let mut buf = state.recent_output.lock().unwrap();
+                        let entry_buf = buf.entry(server_id.clone()).or_default();
+                        entry_buf.push(line.clone());
+                        if entry_buf.len() > 45 {
+                            let excess = entry_buf.len() - 45;
+                            entry_buf.drain(0..excess);
+                        }
+                    }
+
+                    // Track live players & world time for Discord RPC + Player Inspector + status
+                    let mut players_update = server_extras::process_player_stdout_line(
+                        &app,
+                        &state,
+                        &server_id,
+                        &line,
+                    );
+                    let mut time_update: Option<String> = None;
+
+                    if let Some(explicit_count) = players_update {
+                        let mut statuses = state.statuses.lock().unwrap();
+                        if let Some(status) = statuses.get_mut(&server_id) {
+                            status.players_online = explicit_count;
+                        }
+                    } else if let Some(caps) = players_list_re.as_ref().and_then(|re| re.captures(&line)) {
+                        if let Ok(online) = caps[1].parse::<u32>() {
+                            let mut statuses = state.statuses.lock().unwrap();
+                            if let Some(status) = statuses.get_mut(&server_id) {
+                                status.players_online = online;
+                            }
+                            players_update = Some(online);
+                        }
+                    }
+
+                    if let Some(caps) = time_re.as_ref().and_then(|re| re.captures(&line)) {
+                        if let Ok(ticks) = caps[1].parse::<u64>() {
+                            time_update = Some(format_minecraft_time(ticks));
+                        }
+                    } else if line.contains("Set the time to") {
+                        if let Some(ticks) = line
+                            .split("Set the time to")
+                            .nth(1)
+                            .and_then(|rest| rest.trim().split_whitespace().next())
+                            .and_then(|val| val.parse::<u64>().ok())
+                        {
+                            time_update = Some(format_minecraft_time(ticks));
+                        }
+                    }
+
+                    if players_update.is_some() || time_update.is_some() {
+                        state.discord_rpc.update_live_stats(&server_id, players_update, time_update);
+                    }
+
                     let entry = LogEntry {
                         id: Uuid::new_v4().to_string(),
                         timestamp: Local::now(),
@@ -1180,21 +1711,87 @@ impl ServerManager {
                         }
                         state.file_watchers.lock().unwrap().remove(&server_id);
 
-                        let new_state = if exit_status.success() {
-                            ServerState::Stopped
-                        } else {
+                        // Allow stdout/stderr reader tasks a brief window to flush final crash lines
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+
+                        let exit_code = exit_status.code();
+                        let recent = state
+                            .recent_output
+                            .lock()
+                            .unwrap()
+                            .get(&server_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let cfg = state.servers.lock().unwrap().get(&server_id).cloned();
+                        if let Some(ref c) = cfg {
+                            server_extras::remove_server_pid_file(Path::new(&c.server_dir));
+                        }
+
+                        // Minecraft often exits with code 0 even after logging "Failed to start the minecraft server"
+                        let is_crash = !exit_status.success() || server_extras::has_fatal_startup_log(&recent);
+                        let new_state = if is_crash {
                             ServerState::Error
+                        } else {
+                            ServerState::Stopped
                         };
+
+                        if let Some(players) = state.live_players.lock().unwrap().get_mut(&server_id) {
+                            for p in players.values_mut() {
+                                p.online = false;
+                            }
+                        }
+                        let _ = app.emit(
+                            "server-players-updated",
+                            serde_json::json!({ "serverId": server_id }),
+                        );
+
+                        let crash_diagnosis = if is_crash {
+                            Some(server_extras::analyze_server_crash(
+                                &recent,
+                                exit_code,
+                                cfg.as_ref(),
+                            ))
+                        } else {
+                            None
+                        };
+
                         if let Some(status) = state.statuses.lock().unwrap().get_mut(&server_id) {
                             status.state = new_state.clone();
                             status.pid = None;
                             status.start_time = None;
+                            status.players_online = 0;
+                            status.last_exit_code = exit_code;
+                            if let Some((ref reason, ref details)) = crash_diagnosis {
+                                status.crash_reason = Some(reason.clone());
+                                status.crash_details = Some(details.clone());
+                            } else {
+                                status.crash_reason = None;
+                                status.crash_details = None;
+                            }
                         }
-                        let state_name = if exit_status.success() { "stopped" } else { "error" };
+                        state.discord_rpc.clear_for_server(&server_id);
+                        let state_name = if is_crash { "error" } else { "stopped" };
                         let _ = app.emit("server-state", serde_json::json!({
                             "serverId": server_id,
-                            "state": state_name
+                            "state": state_name,
+                            "exitCode": exit_code,
+                            "crashReason": crash_diagnosis.as_ref().map(|(r, _)| r),
+                            "crashDetails": crash_diagnosis.as_ref().map(|(_, d)| d),
                         }));
+                        if let Some((reason, details)) = crash_diagnosis {
+                            let _ = app.emit("server-crash", serde_json::json!({
+                                "serverId": server_id,
+                                "exitCode": exit_code,
+                                "reason": reason,
+                                "details": details,
+                            }));
+                            Self::emit_log(
+                                &app,
+                                &server_id,
+                                LogLevel::Error,
+                                &format!("[Crash Diagnostic] {}", reason),
+                            );
+                        }
                         Self::emit_log(
                             &app,
                             &server_id,
@@ -1334,18 +1931,38 @@ impl ServerManager {
     }
 
     async fn collect_metrics(pid: u32) -> Result<serde_json::Value> {
-        // This would use sysinfo or similar to get actual metrics
-        // For now, return mock data
-        Ok(serde_json::json!({
-            "memory_used": 1024 * 1024 * 1024,
-            "memory_max": 4 * 1024 * 1024 * 1024,
-            "cpu_usage": 15.5,
-            "tps": 20.0,
-            "player_count": 0,
-            "entities": 0,
-            "tile_entities": 0,
-            "chunks_loaded": 0
-        }))
+        let metrics = tokio::task::spawn_blocking(move || {
+            let mut sys = System::new();
+            let target_pid = Pid::from_u32(pid);
+            sys.refresh_processes();
+            sys.refresh_memory();
+            let total_mem = sys.total_memory();
+            if let Some(proc_info) = sys.process(target_pid) {
+                serde_json::json!({
+                    "memory_used": proc_info.memory(),
+                    "memory_max": total_mem,
+                    "cpu_usage": proc_info.cpu_usage(),
+                    "tps": 20.0,
+                    "player_count": 0,
+                    "entities": 0,
+                    "tile_entities": 0,
+                    "chunks_loaded": 0
+                })
+            } else {
+                serde_json::json!({
+                    "memory_used": 0,
+                    "memory_max": total_mem,
+                    "cpu_usage": 0.0,
+                    "tps": 20.0,
+                    "player_count": 0,
+                    "entities": 0,
+                    "tile_entities": 0,
+                    "chunks_loaded": 0
+                })
+            }
+        })
+        .await?;
+        Ok(metrics)
     }
 
     async fn update_status(
@@ -1370,6 +1987,9 @@ impl ServerManager {
             motd: "A Minecraft Server".to_string(),
             tps: None,
             start_time: None,
+            last_exit_code: None,
+            crash_reason: None,
+            crash_details: None,
         });
         
         status.state = new_state;
@@ -1400,6 +2020,58 @@ impl ServerManager {
         };
         let _ = app.emit("server-log", &entry);
     }
+
+    async fn record_startup_failure(
+        app: &AppHandle,
+        state: &AppState,
+        server_id: &str,
+        reason: &str,
+    ) {
+        Self::emit_log(app, server_id, LogLevel::Error, reason);
+        {
+            let mut statuses = state.statuses.lock().unwrap();
+            if let Some(status) = statuses.get_mut(server_id) {
+                status.state = ServerState::Error;
+                status.pid = None;
+                status.start_time = None;
+                status.crash_reason = Some(reason.to_string());
+                status.crash_details = Some(vec![reason.to_string()]);
+            }
+        }
+        let _ = app.emit("server-state", serde_json::json!({
+            "serverId": server_id,
+            "state": "error",
+            "crashReason": reason,
+            "crashDetails": [reason],
+        }));
+        let _ = app.emit("server-crash", serde_json::json!({
+            "serverId": server_id,
+            "reason": reason,
+            "details": [reason],
+        }));
+    }
+
+    pub fn emit_launch_progress(
+        app: &AppHandle,
+        server_id: &str,
+        stage: &str,
+        percent: u8,
+        message: &str,
+    ) {
+        let _ = app.emit(
+            "server-launch-progress",
+            serde_json::json!({
+                "serverId": server_id,
+                "stage": stage,
+                "percent": percent,
+                "message": message,
+            }),
+        );
+    }
+
+    pub fn emit_public_log(app: &AppHandle, server_id: &str, message: &str) {
+        Self::emit_log(app, server_id, LogLevel::Info, message);
+    }
 }
 
 // ==================== Git Sync ====================
@@ -1407,63 +2079,140 @@ impl ServerManager {
 pub struct GitSync;
 
 impl GitSync {
+    fn resolve_credentials(state: &AppState, config: &ServerConfig) -> Option<GitCredentials> {
+        if let (Some(u), Some(t)) = (config.git_username.as_ref(), config.git_token.as_ref()) {
+            if !u.trim().is_empty() && !t.trim().is_empty() {
+                return Some(GitCredentials {
+                    username: u.trim().to_string(),
+                    token: t.trim().to_string(),
+                });
+            }
+        }
+        if let Ok(token) = read_github_token(state) {
+            if !token.trim().is_empty() {
+                return Some(GitCredentials {
+                    username: "x-access-token".to_string(),
+                    token: token.trim().to_string(),
+                });
+            }
+        }
+        None
+    }
+
+    fn collect_live_player_names(state: &AppState, server_id: &str) -> Vec<String> {
+        state
+            .live_players
+            .lock()
+            .ok()
+            .and_then(|map| map.get(server_id).map(|m| m.keys().cloned().collect()))
+            .unwrap_or_default()
+    }
+
+    async fn apply_pulled_manifest(app: &AppHandle, state: &AppState, server_id: &str) {
+        let updated_cfg = {
+            let mut servers = state.servers.lock().unwrap();
+            if let Some(cfg) = servers.get_mut(server_id) {
+                let dir = PathBuf::from(&cfg.server_dir);
+                if server_extras::apply_server_manifest_to_config(&dir, cfg) {
+                    Some(cfg.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if updated_cfg.is_some() {
+            let _ = persist_servers(state).await;
+            let all = state.servers.lock().unwrap().clone();
+            let _ = app.emit("servers-updated", &all);
+        }
+    }
+
     pub async fn sync_before_start(
         app: &AppHandle,
         state: &State<'_, AppState>,
         config: &ServerConfig,
-    ) -> Result<()> {
+    ) -> Result<String> {
         Self::set_sync_status(state, &config.id, SyncStatus::Syncing).await;
-        
-        let repo_path = PathBuf::from(&config.server_dir);
-        let repo = if repo_path.join(".git").exists() {
-            Repository::open(&repo_path)?
-        } else {
-            GitManager::init_repo(&repo_path, config.git_repo_url.as_deref())?
-        };
 
-        let credentials = config.git_username.as_ref().zip(config.git_token.as_ref())
-            .map(|(u, t)| GitCredentials { username: u.clone(), token: t.clone() });
+        let config_clone = config.clone();
+        let credentials = Self::resolve_credentials(state, config);
 
-        GitManager::pull(&repo, credentials.as_ref(), &config.git_branch)?;
-        
-        Self::set_sync_status(state, &config.id, SyncStatus::Success).await;
-        Self::update_last_sync(state, &config.id).await;
-        
-        let _ = app.emit("sync-status", serde_json::json!({
-            "server_id": config.id,
-            "status": "success",
-            "message": "Synced before start"
-        }));
+        let result = tokio::task::spawn_blocking(move || -> Result<String> {
+            let repo_path = PathBuf::from(&config_clone.server_dir);
+            let repo = GitManager::ensure_repo(
+                &repo_path,
+                config_clone.git_repo_url.as_deref(),
+                &config_clone.git_branch,
+                &config_clone.git_ignored_paths,
+            )?;
+            GitManager::pull(&repo, credentials.as_ref(), &config_clone.git_branch)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Sync task failed: {}", e))?;
 
-        Ok(())
+        match result {
+            Ok(msg) => {
+                Self::apply_pulled_manifest(app, state, &config.id).await;
+                Self::set_sync_status(state, &config.id, SyncStatus::Success).await;
+                Self::update_last_sync(state, &config.id).await;
+                let _ = app.emit("sync-status", serde_json::json!({
+                    "server_id": config.id,
+                    "status": "success",
+                    "message": msg
+                }));
+                Ok(msg)
+            }
+            Err(err) => {
+                Self::set_sync_status(state, &config.id, SyncStatus::Error(err.to_string())).await;
+                Err(err)
+            }
+        }
     }
 
-    pub async fn sync_after_stop(
+    pub async fn sync_after_stop_inner(
         app: &AppHandle,
-        state: &State<'_, AppState>,
+        state: &AppState,
         config: &ServerConfig,
     ) -> Result<()> {
         Self::set_sync_status(state, &config.id, SyncStatus::Syncing).await;
 
-        let repo_path = PathBuf::from(&config.server_dir);
-        let repo = Repository::open(&repo_path)?;
-
-        let credentials = config.git_username.as_ref().zip(config.git_token.as_ref())
-            .map(|(u, t)| GitCredentials { username: u.clone(), token: t.clone() });
-
+        let config_clone = config.clone();
+        let live_names = Self::collect_live_player_names(state, &config.id);
+        let credentials = Self::resolve_credentials(state, config);
         let message = format!("Auto-sync: Server stopped at {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-        GitManager::push(&repo, credentials.as_ref(), &config.git_branch, &message)?;
 
-        Self::set_sync_status(state, &config.id, SyncStatus::Success).await;
-        Self::update_last_sync(state, &config.id).await;
+        let result = tokio::task::spawn_blocking(move || -> Result<String> {
+            let repo_path = PathBuf::from(&config_clone.server_dir);
+            let _ = server_extras::write_server_manifest(&repo_path, &config_clone, &live_names);
+            let repo = GitManager::ensure_repo(
+                &repo_path,
+                config_clone.git_repo_url.as_deref(),
+                &config_clone.git_branch,
+                &config_clone.git_ignored_paths,
+            )?;
+            GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &message)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Sync task failed: {}", e))?;
 
-        let _ = app.emit("sync-status", serde_json::json!({
-            "server_id": config.id,
-            "status": "success",
-            "message": "Synced after stop"
-        }));
-
-        Ok(())
+        match result {
+            Ok(msg) => {
+                Self::set_sync_status(state, &config.id, SyncStatus::Success).await;
+                Self::update_last_sync(state, &config.id).await;
+                let _ = app.emit("sync-status", serde_json::json!({
+                    "server_id": config.id,
+                    "status": "success",
+                    "message": msg
+                }));
+                Ok(())
+            }
+            Err(err) => {
+                Self::set_sync_status(state, &config.id, SyncStatus::Error(err.to_string())).await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn start_auto_sync(
@@ -1522,29 +2271,37 @@ impl GitSync {
         let Some(config) = config else { return Ok(()) };
         if config.git_repo_url.is_none() { return Ok(()); }
 
-        let repo_path = PathBuf::from(&config.server_dir);
-        let repo = Repository::open(&repo_path)?;
-
-        if !GitManager::has_changes(&repo)? {
-            return Ok(());
-        }
-
-        Self::set_sync_status(state, server_id, SyncStatus::Syncing).await;
-
-        let credentials = config.git_username.as_ref().zip(config.git_token.as_ref())
-            .map(|(u, t)| GitCredentials { username: u.clone(), token: t.clone() });
-
+        let credentials = Self::resolve_credentials(state, &config);
+        let config_clone = config.clone();
         let message = format!("Auto-sync: Changes at {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-        GitManager::push(&repo, credentials.as_ref(), &config.git_branch, &message)?;
 
-        Self::set_sync_status(state, server_id, SyncStatus::Success).await;
-        Self::update_last_sync(state, server_id).await;
+        let changed_and_pushed = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let repo_path = PathBuf::from(&config_clone.server_dir);
+            let repo = GitManager::ensure_repo(
+                &repo_path,
+                config_clone.git_repo_url.as_deref(),
+                &config_clone.git_branch,
+                &config_clone.git_ignored_paths,
+            )?;
+            if !GitManager::has_changes(&repo)? {
+                return Ok(None);
+            }
+            let msg = GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &message)?;
+            Ok(Some(msg))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Auto-sync task failed: {}", e))??;
 
-        let _ = app.emit("sync-status", serde_json::json!({
-            "server_id": server_id,
-            "status": "success",
-            "message": "Auto-synced changes"
-        }));
+        if let Some(msg) = changed_and_pushed {
+            Self::set_sync_status(state, server_id, SyncStatus::Success).await;
+            Self::update_last_sync(state, server_id).await;
+
+            let _ = app.emit("sync-status", serde_json::json!({
+                "server_id": server_id,
+                "status": "success",
+                "message": msg
+            }));
+        }
 
         Ok(())
     }
@@ -1554,47 +2311,70 @@ impl GitSync {
         state: State<'_, AppState>,
         server_id: String,
         direction: SyncDirection,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let config = {
             let servers = state.servers.lock().unwrap();
             servers.get(&server_id).cloned()
         };
 
         let Some(config) = config else { return Err(anyhow::anyhow!("Server not found")) };
-        if config.git_repo_url.is_none() { return Err(anyhow::anyhow!("No git repo configured")); }
-
-        Self::set_sync_status(&state, &server_id, SyncStatus::Syncing).await;
-
-        let repo_path = PathBuf::from(&config.server_dir);
-        let repo = Repository::open(&repo_path)?;
-
-        let credentials = config.git_username.as_ref().zip(config.git_token.as_ref())
-            .map(|(u, t)| GitCredentials { username: u.clone(), token: t.clone() });
-
-        match direction {
-            SyncDirection::Pull => {
-                GitManager::pull(&repo, credentials.as_ref(), &config.git_branch)?;
-                let _ = app.emit("sync-status", serde_json::json!({
-                    "server_id": server_id,
-                    "status": "success",
-                    "message": "Pulled latest changes"
-                }));
-            }
-            SyncDirection::Push => {
-                let message = format!("Manual push: {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-                GitManager::push(&repo, credentials.as_ref(), &config.git_branch, &message)?;
-                let _ = app.emit("sync-status", serde_json::json!({
-                    "server_id": server_id,
-                    "status": "success",
-                    "message": "Pushed changes"
-                }));
-            }
+        if config.git_repo_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Err(anyhow::anyhow!("No Git repository URL configured for this server"));
         }
 
-        Self::set_sync_status(&state, &server_id, SyncStatus::Success).await;
-        Self::update_last_sync(&state, &server_id).await;
+        Self::set_sync_status(&state, &server_id, SyncStatus::Syncing).await;
+        let credentials = Self::resolve_credentials(&state, &config);
+        let live_names = Self::collect_live_player_names(&state, &server_id);
+        let config_clone = config.clone();
+        let commit_msg = format!("Manual push: {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+        let is_pull = matches!(direction, SyncDirection::Pull);
 
-        Ok(())
+        let result = tokio::task::spawn_blocking(move || -> Result<String> {
+            let repo_path = PathBuf::from(&config_clone.server_dir);
+            let repo = GitManager::ensure_repo(
+                &repo_path,
+                config_clone.git_repo_url.as_deref(),
+                &config_clone.git_branch,
+                &config_clone.git_ignored_paths,
+            )?;
+
+            match direction {
+                SyncDirection::Pull => {
+                    GitManager::pull(&repo, credentials.as_ref(), &config_clone.git_branch)
+                }
+                SyncDirection::Push => {
+                    let _ = server_extras::write_server_manifest(&repo_path, &config_clone, &live_names);
+                    GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &commit_msg)
+                }
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Sync task failed: {}", e))?;
+
+        match result {
+            Ok(msg) => {
+                if is_pull {
+                    Self::apply_pulled_manifest(&app, &state, &server_id).await;
+                }
+                Self::set_sync_status(&state, &server_id, SyncStatus::Success).await;
+                Self::update_last_sync(&state, &server_id).await;
+                let _ = app.emit("sync-status", serde_json::json!({
+                    "server_id": server_id,
+                    "status": "success",
+                    "message": msg
+                }));
+                Ok(msg)
+            }
+            Err(err) => {
+                Self::set_sync_status(&state, &server_id, SyncStatus::Error(err.to_string())).await;
+                let _ = app.emit("sync-status", serde_json::json!({
+                    "server_id": server_id,
+                    "status": "error",
+                    "message": err.to_string()
+                }));
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_git_status(
@@ -1607,9 +2387,18 @@ impl GitSync {
         };
 
         let Some(config) = config else { return Err(anyhow::anyhow!("Server not found")) };
-        let repo_path = PathBuf::from(&config.server_dir);
-        let repo = Repository::open(&repo_path)?;
-        GitManager::get_status(&repo)
+        tokio::task::spawn_blocking(move || -> Result<Vec<GitFileStatus>> {
+            let repo_path = PathBuf::from(&config.server_dir);
+            let repo = GitManager::ensure_repo(
+                &repo_path,
+                config.git_repo_url.as_deref(),
+                &config.git_branch,
+                &config.git_ignored_paths,
+            )?;
+            GitManager::get_status(&repo)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Git status task failed: {}", e))?
     }
 
     async fn set_sync_status(state: &AppState, server_id: &str, status: SyncStatus) {
@@ -1641,12 +2430,10 @@ pub struct BackupManager;
 impl BackupManager {
     pub async fn create_backup(
         app: AppHandle,
-        state: State<'_, AppState>,
+        _state: State<'_, AppState>,
         server_id: String,
         backup: BackupInfo,
     ) -> Result<()> {
-        // Implementation would go here
-        // For now, just emit the event
         let _ = app.emit("backup-progress", serde_json::json!({
             "server_id": server_id,
             "backup_id": backup.id,
@@ -1658,25 +2445,25 @@ impl BackupManager {
     }
 
     pub async fn restore_backup(
-        app: AppHandle,
-        state: State<'_, AppState>,
-        server_id: String,
-        backup_id: String,
+        _app: AppHandle,
+        _state: State<'_, AppState>,
+        _server_id: String,
+        _backup_id: String,
     ) -> Result<()> {
         Ok(())
     }
 
     pub async fn list_backups(
-        state: State<'_, AppState>,
-        server_id: String,
+        _state: State<'_, AppState>,
+        _server_id: String,
     ) -> Result<Vec<BackupInfo>> {
         Ok(vec![])
     }
 
     pub async fn delete_backup(
-        state: State<'_, AppState>,
-        server_id: String,
-        backup_id: String,
+        _state: State<'_, AppState>,
+        _server_id: String,
+        _backup_id: String,
     ) -> Result<()> {
         Ok(())
     }
@@ -1696,7 +2483,10 @@ impl JavaManager {
             if !seen.insert(canonical.clone()) {
                 continue;
             }
-            let output = match Command::new(&canonical).arg("-version").output() {
+            let mut check_cmd = Command::new(&canonical);
+            check_cmd.arg("-version");
+            server_extras::apply_no_window_std(&mut check_cmd);
+            let output = match check_cmd.output() {
                 Ok(output) if output.status.success() => output,
                 _ => continue,
             };
@@ -1709,7 +2499,7 @@ impl JavaManager {
                 continue;
             };
             installations.push(JavaInstallation {
-                path: canonical.to_string_lossy().into_owned(),
+                path: server_extras::strip_windows_verbatim_prefix(&canonical.to_string_lossy()),
                 version,
                 vendor: Self::detect_vendor(&details),
                 architecture: if cfg!(target_arch = "x86_64") { "x64".to_string() } else { "arm64".to_string() },
@@ -1722,9 +2512,10 @@ impl JavaManager {
     fn get_java_paths() -> Vec<PathBuf> {
         let executable = if cfg!(target_os = "windows") { "java.exe" } else { "java" };
         let mut paths = Vec::new();
-        if let Ok(output) = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" })
-            .arg("java")
-            .output()
+        let mut where_cmd = Command::new(if cfg!(target_os = "windows") { "where" } else { "which" });
+        where_cmd.arg("java");
+        server_extras::apply_no_window_std(&mut where_cmd);
+        if let Ok(output) = where_cmd.output()
         {
             if output.status.success() {
                 paths.extend(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from));
@@ -1735,6 +2526,9 @@ impl JavaManager {
         }
 
         let mut roots = Vec::new();
+        if let Some(app_data) = dirs::data_dir() {
+            roots.push(app_data.join("ShulkerSync").join("java"));
+        }
         if cfg!(target_os = "windows") {
             for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
                 if let Some(program_files) = std::env::var_os(variable) {
@@ -1742,8 +2536,13 @@ impl JavaManager {
                     roots.extend([
                         root.join("Java"),
                         root.join("Eclipse Adoptium"),
+                        root.join("AdoptOpenJDK"),
                         root.join("Microsoft"),
                         root.join("Zulu"),
+                        root.join("Amazon Corretto"),
+                        root.join("BellSoft"),
+                        root.join("GraalVM"),
+                        root.join("Common Files").join("Oracle").join("Java").join("javapath"),
                     ]);
                 }
             }
@@ -1753,6 +2552,7 @@ impl JavaManager {
                     local.join("Programs").join("Eclipse Adoptium"),
                     local.join("Programs").join("Microsoft"),
                     local.join("Programs").join("Zulu"),
+                    local.join("Microsoft").join("WinGet").join("Packages"),
                 ]);
             }
             if let Some(user_profile) = std::env::var_os("USERPROFILE") {
@@ -1760,6 +2560,10 @@ impl JavaManager {
                 roots.extend([
                     home.join(".jdks"),
                     home.join("scoop").join("apps").join("temurin"),
+                    home.join("scoop").join("apps").join("temurin17-jdk"),
+                    home.join("scoop").join("apps").join("temurin21-jdk"),
+                    home.join("scoop").join("apps").join("temurin25-jdk"),
+                    home.join("scoop").join("apps").join("temurin8-jdk"),
                     home.join("scoop").join("apps").join("openjdk"),
                     home.join("scoop").join("apps").join("zulu"),
                 ]);
@@ -1769,8 +2573,15 @@ impl JavaManager {
                 PathBuf::from("/usr/lib/jvm"),
                 PathBuf::from("/usr/java"),
                 PathBuf::from("/opt/java"),
+                PathBuf::from("/opt/homebrew/opt"),
                 PathBuf::from("/Library/Java/JavaVirtualMachines"),
             ]);
+            if let Some(home) = dirs::home_dir() {
+                roots.extend([
+                    home.join(".jdks"),
+                    home.join(".sdkman").join("candidates").join("java"),
+                ]);
+            }
         }
         for root in roots {
             Self::collect_java_candidates(&root, executable, &mut paths, 0);
@@ -1790,7 +2601,7 @@ impl JavaManager {
         if macos.is_file() {
             paths.push(macos);
         }
-        if depth >= 2 {
+        if depth >= 3 {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(root) {
@@ -1849,8 +2660,8 @@ impl JavaManager {
     }
 
     pub async fn download_java(app: AppHandle, version: String) -> Result<String, String> {
-        if !matches!(version.as_str(), "8" | "17" | "21") {
-            return Err("Only Java 8, 17, and 21 downloads are supported.".to_string());
+        if !matches!(version.as_str(), "8" | "11" | "17" | "21" | "25") {
+            return Err("Supported Eclipse Temurin LTS downloads are Java 8, 11, 17, 21, and 25.".to_string());
         }
         let (os, extension) = if cfg!(target_os = "windows") {
             ("windows", "zip")
@@ -1876,7 +2687,7 @@ impl JavaManager {
         let final_root = java_root.join(format!("temurin-{}", version));
         if final_root.exists() {
             if let Some(java) = Self::find_java_binary(&final_root)? {
-                return Ok(java.to_string_lossy().into_owned());
+                return Ok(server_extras::strip_windows_verbatim_prefix(&java.to_string_lossy()));
             }
             return Err(format!("An incomplete Java {} installation already exists at {}", version, final_root.display()));
         }
@@ -2117,14 +2928,17 @@ async fn download_server_artifact(
 }
 
 async fn run_java_installer(
+    mc_version: &str,
     java_path: Option<&str>,
+    java_version: &str,
     args: &[String],
     working_dir: &Path,
 ) -> Result<(), String> {
-    let java = java_path.filter(|value| !value.trim().is_empty()).unwrap_or("java");
-    let output = TokioCommand::new(java)
-        .args(args)
-        .current_dir(working_dir)
+    let java = server_extras::resolve_java_for_installer(mc_version, java_path, java_version).await;
+    let mut cmd = TokioCommand::new(&java);
+    cmd.args(args).current_dir(working_dir);
+    server_extras::apply_no_window_tokio(&mut cmd);
+    let output = cmd
         .output()
         .await
         .map_err(|error| format!("Could not run Java installer using '{}': {}", java, error))?;
@@ -2156,6 +2970,7 @@ async fn install_server_core(
         validate_core_version(loader_version)?;
     }
     let java_path = request.java.path.as_deref();
+    let java_version = request.java.version.as_str();
     let server_dir_string = server_dir.to_string_lossy().into_owned();
 
     match request.server_type.as_str() {
@@ -2251,7 +3066,7 @@ async fn install_server_core(
                 "-dir".to_string(),
                 server_dir_string,
             ];
-            let install_result = run_java_installer(java_path, &args, server_dir).await;
+            let install_result = run_java_installer(minecraft_version, java_path, java_version, &args, server_dir).await;
             let cleanup_result = std::fs::remove_file(&installer_path)
                 .map_err(|error| format!("Could not remove temporary Fabric installer: {}", error));
             install_result?;
@@ -2294,7 +3109,7 @@ async fn install_server_core(
                 "--install-dir".to_string(),
                 server_dir_string,
             ];
-            let install_result = run_java_installer(java_path, &args, server_dir).await;
+            let install_result = run_java_installer(minecraft_version, java_path, java_version, &args, server_dir).await;
             let cleanup_result = std::fs::remove_file(&installer_path)
                 .map_err(|error| format!("Could not remove temporary Quilt installer: {}", error));
             install_result?;
@@ -2321,16 +3136,29 @@ async fn install_server_core(
                 installer_name,
                 "--installServer".to_string(),
             ];
-            let install_result = run_java_installer(java_path, &args, server_dir).await;
+            let install_result = run_java_installer(minecraft_version, java_path, java_version, &args, server_dir).await;
             let cleanup_result = std::fs::remove_file(&installer_path)
                 .map_err(|error| format!("Could not remove temporary Forge installer: {}", error));
             install_result?;
             cleanup_result?;
-            let args_file = format!(
+            let win_args_file = format!(
+                "libraries/net/minecraftforge/forge/{}/win_args.txt",
+                version
+            );
+            let unix_args_file = format!(
                 "libraries/net/minecraftforge/forge/{}/unix_args.txt",
                 version
             );
-            if server_dir.join(&args_file).is_file() {
+            let preferred_args = if cfg!(target_os = "windows") && server_dir.join(&win_args_file).is_file() {
+                Some(win_args_file)
+            } else if server_dir.join(&unix_args_file).is_file() {
+                Some(unix_args_file)
+            } else if server_dir.join(&win_args_file).is_file() {
+                Some(win_args_file)
+            } else {
+                None
+            };
+            if let Some(args_file) = preferred_args {
                 Ok((
                     "server.jar".to_string(),
                     vec!["@user_jvm_args.txt".to_string(), format!("@{}", args_file)],
@@ -2359,15 +3187,24 @@ async fn install_server_core(
                 installer_name,
                 "--installServer".to_string(),
             ];
-            let install_result = run_java_installer(java_path, &args, server_dir).await;
+            let install_result = run_java_installer(minecraft_version, java_path, java_version, &args, server_dir).await;
             let cleanup_result = std::fs::remove_file(&installer_path)
                 .map_err(|error| format!("Could not remove temporary NeoForge installer: {}", error));
             install_result?;
             cleanup_result?;
-            let args_file = format!(
+            let win_args_file = format!(
+                "libraries/net/neoforged/neoforge/{}/win_args.txt",
+                loader_version
+            );
+            let unix_args_file = format!(
                 "libraries/net/neoforged/neoforge/{}/unix_args.txt",
                 loader_version
             );
+            let args_file = if cfg!(target_os = "windows") && server_dir.join(&win_args_file).is_file() {
+                win_args_file
+            } else {
+                unix_args_file
+            };
             ensure_installed_file(server_dir, &args_file)?;
             Ok((
                 "server.jar".to_string(),
@@ -2388,7 +3225,7 @@ async fn install_server_core(
                 "--rev".to_string(),
                 minecraft_version.to_string(),
             ];
-            let install_result = run_java_installer(java_path, &args, server_dir).await;
+            let install_result = run_java_installer(minecraft_version, java_path, java_version, &args, server_dir).await;
             let cleanup_result = std::fs::remove_file(&installer_path)
                 .map_err(|error| format!("Could not remove temporary BuildTools installer: {}", error));
             install_result?;
@@ -2419,7 +3256,7 @@ fn ensure_installed_file(server_dir: &Path, file_name: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn write_server_properties(server_dir: &Path, config: &ServerConfig) -> Result<(), String> {
+pub(crate) fn write_server_properties(server_dir: &Path, config: &ServerConfig) -> Result<(), String> {
     let mut values = config.properties.clone();
     values.extend([
         ("server-port".to_string(), config.port.to_string()),
@@ -2472,7 +3309,7 @@ fn write_server_properties(server_dir: &Path, config: &ServerConfig) -> Result<(
         .map_err(|error| format!("Could not write server.properties: {}", error))
 }
 
-fn validate_server_icon(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn validate_server_icon(bytes: &[u8]) -> Result<(), String> {
     const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.len() < 24 || bytes.len() > 1024 * 1024 || bytes.get(..8) != Some(&PNG_SIGNATURE[..]) {
         return Err("Server icon must be a valid PNG image smaller than 1 MB".to_string());
@@ -2491,7 +3328,7 @@ fn write_server_icon(server_dir: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("Could not save server-icon.png: {}", error))
 }
 
-fn escape_property_value(value: &str) -> String {
+pub(crate) fn escape_property_value(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -2511,15 +3348,33 @@ fn escape_property_value(value: &str) -> String {
 const MAX_MOD_FILE_SIZE: u64 = 256 * 1024 * 1024;
 const MODRINTH_USER_AGENT: &str = "ShulkerSync/2.0.1 (https://github.com/mtpssss/ShulkerSync-source-)";
 
-fn modrinth_client() -> Result<Client, String> {
+pub(crate) fn modrinth_client() -> Result<Client, String> {
     Client::builder()
         .user_agent(MODRINTH_USER_AGENT)
-        .timeout(Duration::from_secs(45))
+        .http1_only()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())
 }
 
-fn validate_minecraft_version(value: &str) -> Result<(), String> {
+fn fresh_download_client() -> Result<Client, String> {
+    Client::builder()
+        .user_agent(MODRINTH_USER_AGENT)
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn validate_minecraft_version(value: &str) -> Result<(), String> {
     if value.is_empty()
         || value.len() > 32
         || !value
@@ -2531,17 +3386,17 @@ fn validate_minecraft_version(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_modrinth_loader(value: &str) -> bool {
+pub(crate) fn is_modrinth_loader(value: &str) -> bool {
     matches!(value, "fabric" | "forge" | "neoforge" | "quilt")
 }
 
-fn modpack_base_dir() -> Result<PathBuf, String> {
+pub(crate) fn modpack_base_dir() -> Result<PathBuf, String> {
     dirs::document_dir()
         .map(|path| path.join("ShulkerSync Modpacks"))
         .ok_or_else(|| "Could not locate the Documents folder".to_string())
 }
 
-fn sanitize_modpack_name(name: &str) -> Result<String, String> {
+pub(crate) fn sanitize_modpack_name(name: &str) -> Result<String, String> {
     let mut slug = String::new();
     let mut previous_separator = false;
     for character in name.trim().chars() {
@@ -2567,7 +3422,7 @@ fn sanitize_modpack_name(name: &str) -> Result<String, String> {
     Ok(slug.to_string())
 }
 
-fn find_modpack_by_id(base_dir: &Path, id: &str) -> Result<(PathBuf, ModpackFolderRecord), String> {
+pub(crate) fn find_modpack_by_id(base_dir: &Path, id: &str) -> Result<(PathBuf, ModpackFolderRecord), String> {
     if id.is_empty() || id.len() > 80 || !id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') {
         return Err("Invalid modpack ID".to_string());
     }
@@ -2628,27 +3483,18 @@ fn modpack_files(record: &ModpackFolderRecord) -> Result<Vec<ModrinthDownloadFil
     }).collect()
 }
 
-fn github_credential_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new("com.shulkersync.app", "github-personal-access-token")
-        .map_err(|error| format!("Could not access the system credential store: {}", error))
+pub(crate) fn read_github_token(state: &AppState) -> Result<String, String> {
+    server_extras::read_github_token_cached(state)
 }
 
-fn read_github_token() -> Result<String, String> {
-    let entry = github_credential_entry()?;
-    entry.get_password().map_err(|error| match error {
-        keyring::Error::NoEntry => "No GitHub account is connected.".to_string(),
-        other => format!("Could not read the GitHub token from the system credential store: {}", other),
-    })
-}
-
-fn github_api_client() -> Result<Client, String> {
+pub(crate) fn github_api_client() -> Result<Client, String> {
     Client::builder()
         .user_agent("ShulkerSync/2.0.1")
         .build()
         .map_err(|error| format!("Could not initialize GitHub API client: {}", error))
 }
 
-async fn github_error(response: reqwest::Response) -> String {
+pub(crate) async fn github_error(response: reqwest::Response) -> String {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     let detail = serde_json::from_str::<serde_json::Value>(&body)
@@ -2662,7 +3508,7 @@ async fn github_error(response: reqwest::Response) -> String {
     }
 }
 
-async fn fetch_github_user(token: &str) -> Result<GithubUser, String> {
+pub(crate) async fn fetch_github_user(token: &str) -> Result<GithubUser, String> {
     let response = github_api_client()?
         .get("https://api.github.com/user")
         .bearer_auth(token)
@@ -2682,7 +3528,7 @@ async fn fetch_github_user(token: &str) -> Result<GithubUser, String> {
     })
 }
 
-fn validate_github_repository_name(full_name: &str) -> Result<(&str, &str), String> {
+pub(crate) fn validate_github_repository_name(full_name: &str) -> Result<(&str, &str), String> {
     let mut parts = full_name.split('/');
     let owner = parts.next().unwrap_or_default();
     let name = parts.next().unwrap_or_default();
@@ -2696,51 +3542,73 @@ fn validate_github_repository_name(full_name: &str) -> Result<(&str, &str), Stri
                 })
         })
     {
-        return Err("Choose a valid GitHub repository from the list.".to_string());
+        return Err("Enter a valid GitHub repository (owner/repo).".to_string());
     }
     Ok((owner, name))
 }
 
 #[tauri::command]
-async fn github_connect_cmd(token: String) -> Result<GithubUser, String> {
+async fn set_auth_mode_cmd(state: State<'_, AppState>, guest_mode: bool) -> Result<bool, String> {
+    *state.guest_mode.lock().unwrap() = guest_mode;
+    Ok(guest_mode)
+}
+
+#[tauri::command]
+async fn set_server_acl_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+    permissions: Option<ServerAclPermissions>,
+) -> Result<(), String> {
+    let mut acls = state.server_acls.lock().unwrap();
+    match permissions {
+        Some(perms) => {
+            acls.insert(server_id, perms);
+        }
+        None => {
+            acls.remove(&server_id);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn github_connect_cmd(state: State<'_, AppState>, token: String) -> Result<GithubUser, String> {
     let token = token.trim();
     if token.is_empty() || token.len() > 4096 {
-        return Err("Enter a valid GitHub personal access token.".to_string());
+        return Err("Enter a valid GitHub token or authorize via GitHub in your browser.".to_string());
     }
     let user = fetch_github_user(token).await?;
-    github_credential_entry()?
-        .set_password(token)
-        .map_err(|error| format!("GitHub account verified, but the token could not be saved securely: {}", error))?;
+    server_extras::save_github_token_persistent(&state, token)?;
+    *state.guest_mode.lock().unwrap() = false;
     Ok(user)
 }
 
 #[tauri::command]
-async fn github_get_user_cmd() -> Result<GithubUser, String> {
-    let token = read_github_token()?;
+async fn github_get_user_cmd(state: State<'_, AppState>) -> Result<GithubUser, String> {
+    ensure_cloud_allowed(&state)?;
+    let token = read_github_token(&state)?;
     fetch_github_user(&token).await
 }
 
 #[tauri::command]
-async fn github_disconnect_cmd() -> Result<(), String> {
-    let entry = github_credential_entry()?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(format!("Could not remove the GitHub token from the system credential store: {}", error)),
-    }
+async fn github_disconnect_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    *state.guest_mode.lock().unwrap() = false;
+    server_extras::clear_github_token_persistent(&state);
+    Ok(())
 }
 
 #[tauri::command]
-async fn github_list_repositories_cmd() -> Result<Vec<GithubRepository>, String> {
-    let token = read_github_token()?;
+async fn github_list_repositories_cmd(state: State<'_, AppState>) -> Result<Vec<GithubRepository>, String> {
+    ensure_cloud_allowed(&state)?;
+    let token = read_github_token(&state)?;
     let client = github_api_client()?;
     let mut repositories = Vec::new();
-    for page in 1..=100 {
+    for page in 1..=10 {
         let response = client
             .get("https://api.github.com/user/repos")
             .bearer_auth(&token)
             .header("Accept", "application/vnd.github+json")
             .query(&[
-                ("visibility", "all"),
                 ("affiliation", "owner,collaborator,organization_member"),
                 ("per_page", "100"),
                 ("page", &page.to_string()),
@@ -2755,37 +3623,42 @@ async fn github_list_repositories_cmd() -> Result<Vec<GithubRepository>, String>
         let page_repositories: Vec<GithubRepositoryResponse> = response.json().await
             .map_err(|error| format!("Could not read GitHub repositories: {}", error))?;
         let page_size = page_repositories.len();
-        repositories.extend(page_repositories.into_iter().map(|repo| {
-            let permissions = repo.permissions.unwrap_or(GithubPermissions {
-                admin: None,
-                maintain: None,
-                push: None,
-                triage: None,
-                pull: None,
-            });
-            let permission = if permissions.admin == Some(true) {
-                "admin"
-            } else if permissions.maintain == Some(true) {
-                "maintain"
-            } else if permissions.push == Some(true) {
-                "write"
-            } else if permissions.triage == Some(true) {
-                "triage"
-            } else if permissions.pull == Some(true) {
-                "read"
-            } else {
-                "unknown"
-            };
-            GithubRepository {
-                full_name: repo.full_name,
-                name: repo.name,
-                owner: repo.owner.login,
-                private: repo.private,
-                html_url: repo.html_url,
-                default_branch: repo.default_branch,
-                permission: permission.to_string(),
-            }
-        }));
+        repositories.extend(
+            page_repositories
+                .into_iter()
+                .filter(|repo| repo.private)
+                .map(|repo| {
+                    let permissions = repo.permissions.unwrap_or(GithubPermissions {
+                        admin: None,
+                        maintain: None,
+                        push: None,
+                        triage: None,
+                        pull: None,
+                    });
+                    let permission = if permissions.admin == Some(true) {
+                        "admin"
+                    } else if permissions.maintain == Some(true) {
+                        "maintain"
+                    } else if permissions.push == Some(true) {
+                        "write"
+                    } else if permissions.triage == Some(true) {
+                        "triage"
+                    } else if permissions.pull == Some(true) {
+                        "read"
+                    } else {
+                        "unknown"
+                    };
+                    GithubRepository {
+                        full_name: repo.full_name,
+                        name: repo.name,
+                        owner: repo.owner.login,
+                        private: repo.private,
+                        html_url: repo.html_url,
+                        default_branch: repo.default_branch,
+                        permission: permission.to_string(),
+                    }
+                }),
+        );
         if page_size < 100 {
             break;
         }
@@ -2869,16 +3742,18 @@ async fn github_write_sync_file(
 
 #[tauri::command]
 async fn github_sync_app_data_cmd(
+    state: State<'_, AppState>,
     repository_full_name: String,
     action: String,
     payload: Option<serde_json::Value>,
     baseline: Option<String>,
 ) -> Result<GithubSyncResult, String> {
+    ensure_cloud_allowed(&state)?;
     let (owner, repository) = validate_github_repository_name(&repository_full_name)?;
     if !matches!(action.as_str(), "pull" | "push" | "sync") {
         return Err("Choose pull, push, or sync.".to_string());
     }
-    let token = read_github_token()?;
+    let token = read_github_token(&state)?;
     let client = github_api_client()?;
     let details_response = client
         .get(format!("https://api.github.com/repos/{}/{}", owner, repository))
@@ -2968,32 +3843,336 @@ async fn github_sync_app_data_cmd(
 }
 
 #[tauri::command]
-async fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String> {
+async fn github_validate_and_init_storage_repo_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+) -> Result<StorageRepoInitResult, String> {
+    github_social::validate_and_init_storage_repo(&state, repository_full_name).await
+}
+
+#[tauri::command]
+async fn github_load_profile_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+) -> Result<UserSocialProfile, String> {
+    github_social::load_profile(&state, repository_full_name).await
+}
+
+#[tauri::command]
+async fn github_save_profile_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    discord_tag: Option<String>,
+    telegram_tag: Option<String>,
+) -> Result<UserSocialProfile, String> {
+    github_social::save_profile(&state, repository_full_name, discord_tag, telegram_tag).await
+}
+
+#[tauri::command]
+async fn github_lookup_user_cmd(
+    state: State<'_, AppState>,
+    username: String,
+) -> Result<FriendRecord, String> {
+    github_social::lookup_github_friend(&state, username).await
+}
+
+#[tauri::command]
+async fn github_load_friends_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+) -> Result<Vec<FriendRecord>, String> {
+    github_social::load_friends(&state, repository_full_name).await
+}
+
+#[tauri::command]
+async fn github_save_friends_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    friends: Vec<FriendRecord>,
+) -> Result<Vec<FriendRecord>, String> {
+    github_social::save_friends(&state, repository_full_name, friends).await
+}
+
+#[tauri::command]
+async fn github_update_server_friend_acl_cmd(
+    state: State<'_, AppState>,
+    server_repo_full_name: String,
+    server_id: String,
+    server_name: String,
+    minecraft_version: String,
+    loader: String,
+    friend_username: String,
+    permissions: ServerAclPermissions,
+) -> Result<AclUpdateResult, String> {
+    github_social::update_server_friend_acl(
+        &state,
+        server_repo_full_name,
+        server_id,
+        server_name,
+        minecraft_version,
+        loader,
+        friend_username,
+        permissions,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn github_discover_shared_servers_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<SharedServerRecord>, String> {
+    github_social::discover_shared_servers(&state).await
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemMemoryInfo {
+    total_mb: u64,
+    available_mb: u64,
+    used_mb: u64,
+    total_gb: u32,
+    recommended_max_gb: u32,
+    hostname: String,
+    os_name: String,
+    cpu_brand: String,
+    cpu_cores: usize,
+    cpu_usage_pct: f32,
+}
+
+#[tauri::command]
+async fn get_system_memory_cmd() -> Result<SystemMemoryInfo, String> {
+    tokio::task::spawn_blocking(|| {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        sys.refresh_cpu();
+        std::thread::sleep(Duration::from_millis(80));
+        sys.refresh_cpu();
+
+        let total_bytes = sys.total_memory();
+        let available_bytes = sys.available_memory();
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+        let total_mb = total_bytes / (1024 * 1024);
+        let available_mb = available_bytes / (1024 * 1024);
+        let used_mb = used_bytes / (1024 * 1024);
+        let total_gb = ((total_bytes as f64) / (1024.0 * 1024.0 * 1024.0)).round().max(2.0) as u32;
+        let recommended_max_gb = if total_gb > 4 {
+            (total_gb - 2).min(64)
+        } else {
+            total_gb.max(2)
+        };
+
+        let hostname = System::host_name().unwrap_or_else(|| "LOCAL-PC".to_string());
+        let os_name = System::name()
+            .map(|n| {
+                let ver = System::os_version().unwrap_or_default();
+                if ver.is_empty() { n } else { format!("{} {}", n, ver) }
+            })
+            .unwrap_or_else(|| std::env::consts::OS.to_uppercase());
+        let cpus = sys.cpus();
+        let cpu_cores = cpus.len().max(1);
+        let cpu_brand = cpus
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| format!("{} {}", std::env::consts::ARCH.to_uppercase(), "CPU"));
+        let cpu_usage_pct = if cpus.is_empty() {
+            0.0
+        } else {
+            cpus.iter().map(|c| c.cpu_usage()).sum::<f32>() / (cpus.len() as f32)
+        };
+
+        SystemMemoryInfo {
+            total_mb,
+            available_mb,
+            used_mb,
+            total_gb: total_gb.min(128),
+            recommended_max_gb,
+            hostname,
+            os_name,
+            cpu_brand,
+            cpu_cores,
+            cpu_usage_pct,
+        }
+    })
+    .await
+    .map_err(|e| format!("Could not query system memory: {}", e))
+}
+
+#[tauri::command]
+async fn discord_rpc_status_cmd(state: State<'_, AppState>) -> Result<DiscordRpcStatus, String> {
+    Ok(state.discord_rpc.get_status())
+}
+
+#[tauri::command]
+async fn discord_rpc_set_enabled_cmd(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.discord_rpc.set_enabled(enabled))
+}
+
+#[tauri::command]
+async fn discord_rpc_set_client_id_cmd(
+    state: State<'_, AppState>,
+    client_id: String,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.discord_rpc.set_client_id(client_id))
+}
+
+#[tauri::command]
+async fn discord_rpc_set_presence_cmd(
+    state: State<'_, AppState>,
+    details: String,
+    state_text: Option<String>,
+) -> Result<(), String> {
+    state.discord_rpc.set_idle_presence(details, state_text);
+    Ok(())
+}
+
+#[tauri::command]
+async fn discord_rpc_reconnect_cmd(
+    state: State<'_, AppState>,
+) -> Result<DiscordRpcStatus, String> {
+    Ok(state.discord_rpc.reconnect())
+}
+
+#[tauri::command]
+async fn open_external_url_cmd(url: String) -> Result<(), String> {
     let parsed = reqwest::Url::parse(&url).map_err(|error| format!("Invalid external URL: {}", error))?;
     let host = parsed.host_str().unwrap_or_default();
     let allowed_hosts = [
         "github.com",
+        "docs.github.com",
         "tauri.app",
         "react.dev",
         "tailwindcss.com",
         "rust-lang.org",
         "libgit2.org",
+        "modrinth.com",
+        "adoptium.net",
+        "discord.com",
+        "t.me",
+        "www.duckdns.org",
+        "duckdns.org",
+        "playit.gg",
     ];
     if parsed.scheme() != "https" || !allowed_hosts.contains(&host) {
         return Err("This external link is not allowed.".to_string());
     }
-    app.shell().open(url, None).map_err(|error| format!("Could not open the external link: {}", error))
+    let clean_url = parsed.as_str().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", &clean_url]);
+        server_extras::apply_no_window_std(&mut cmd);
+        cmd.spawn()
+            .map_err(|error| format!("Could not open external link: {}", error))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|error| format!("Could not open external link: {}", error))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&clean_url)
+            .spawn()
+            .map_err(|error| format!("Could not open external link: {}", error))?;
+    }
+    Ok(())
 }
 
-async fn replace_modpack_mods(pack_dir: &Path, files: &[ModrinthDownloadFile]) -> Result<(), String> {
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ModpackDownloadProgressPayload {
+    pack_id: String,
+    stage: String,
+    current_file: String,
+    completed: usize,
+    total: usize,
+    percent: u8,
+    message: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ServerCreateProgressPayload {
+    server_id: String,
+    stage: String,
+    percent: u8,
+    message: String,
+}
+
+fn emit_server_create_progress(app: &AppHandle, server_id: &str, stage: &str, percent: u8, message: &str) {
+    let _ = app.emit(
+        "server-create-progress",
+        ServerCreateProgressPayload {
+            server_id: server_id.to_string(),
+            stage: stage.to_string(),
+            percent,
+            message: message.to_string(),
+        },
+    );
+}
+
+enum DownloadProgressTarget<'a> {
+    None,
+    Modpack { app: &'a AppHandle, pack_id: &'a str },
+    ServerCreate { app: &'a AppHandle, server_id: &'a str, start_pct: u8, end_pct: u8 },
+}
+
+async fn replace_modpack_mods(
+    pack_dir: &Path,
+    files: &[ModrinthDownloadFile],
+    app: Option<&AppHandle>,
+    pack_id: Option<&str>,
+) -> Result<(), String> {
+    let mods_dir = pack_dir.join("mods");
     let staging_dir = pack_dir.join(format!(".mods-staging-{}", Uuid::new_v4()));
     let backup_dir = pack_dir.join(format!(".mods-backup-{}", Uuid::new_v4()));
-    if let Err(error) = download_mod_files(&staging_dir, files).await {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(error);
+    std::fs::create_dir_all(&staging_dir)
+        .map_err(|error| format!("Could not create staging mods folder: {}", error))?;
+
+    // Reuse already-downloaded JARs (preserving .jar.disabled state) and only download missing ones
+    let mut to_download: Vec<ModrinthDownloadFile> = Vec::new();
+    for file in files {
+        let existing_enabled = mods_dir.join(&file.file_name);
+        let disabled_name = format!("{}.disabled", file.file_name);
+        let existing_disabled = mods_dir.join(&disabled_name);
+
+        if existing_enabled.is_file()
+            && existing_enabled.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        {
+            if let Err(err) = std::fs::copy(&existing_enabled, staging_dir.join(&file.file_name)) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(format!("Could not copy existing mod {}: {}", file.file_name, err));
+            }
+        } else if existing_disabled.is_file()
+            && existing_disabled.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        {
+            if let Err(err) = std::fs::copy(&existing_disabled, staging_dir.join(&disabled_name)) {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(format!("Could not copy disabled mod {}: {}", disabled_name, err));
+            }
+        } else {
+            to_download.push(file.clone());
+        }
     }
 
-    let mods_dir = pack_dir.join("mods");
+    if !to_download.is_empty() {
+        let progress = match (app, pack_id) {
+            (Some(a), Some(pid)) => DownloadProgressTarget::Modpack { app: a, pack_id: pid },
+            _ => DownloadProgressTarget::None,
+        };
+        if let Err(error) = download_mod_files(&staging_dir, &to_download, progress).await {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(error);
+        }
+    }
+
     let had_existing = mods_dir.exists();
     if had_existing {
         std::fs::rename(&mods_dir, &backup_dir)
@@ -3007,8 +4186,7 @@ async fn replace_modpack_mods(pack_dir: &Path, files: &[ModrinthDownloadFile]) -
         return Err(format!("Could not replace the modpack mods folder: {}", error));
     }
     if had_existing {
-        std::fs::remove_dir_all(&backup_dir)
-            .map_err(|error| format!("Mods were updated, but the previous files could not be removed: {}", error))?;
+        let _ = std::fs::remove_dir_all(&backup_dir);
     }
     Ok(())
 }
@@ -3049,6 +4227,7 @@ fn is_server_compatible_hit(
 async fn download_mod_files(
     mods_dir: &Path,
     files: &[ModrinthDownloadFile],
+    progress: DownloadProgressTarget<'_>,
 ) -> Result<(), String> {
     let mut names = std::collections::HashSet::new();
     let mut urls = Vec::with_capacity(files.len());
@@ -3065,31 +4244,183 @@ async fn download_mod_files(
 
     std::fs::create_dir_all(mods_dir)
         .map_err(|error| format!("Could not create mods folder: {}", error))?;
-    let client = modrinth_client()?;
-    for (file, url) in files.iter().zip(urls) {
+    let mut client = modrinth_client()?;
+    const MAX_ATTEMPTS: u32 = 4;
+    let total = files.len();
+
+    for (index, (file, url)) in files.iter().zip(urls).enumerate() {
         let destination = mods_dir.join(&file.file_name);
         if destination.exists() {
             return Err(format!("A mod file already exists: {}", destination.display()));
         }
-        let response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| format!("Could not download {}: {}", file.title, error))?
-            .error_for_status()
-            .map_err(|error| format!("Modrinth download failed for {}: {}", file.title, error))?;
-        if response.content_length().is_some_and(|size| size > MAX_MOD_FILE_SIZE) {
-            return Err(format!("{} is larger than the 256 MB download limit", file.title));
+
+        let pre_pct = if total > 0 {
+            ((index * 100) / total).min(99) as u8
+        } else {
+            100
+        };
+        match progress {
+            DownloadProgressTarget::Modpack { app, pack_id } => {
+                let _ = app.emit(
+                    "modpack-download-progress",
+                    ModpackDownloadProgressPayload {
+                        pack_id: pack_id.to_string(),
+                        stage: "downloading".to_string(),
+                        current_file: file.title.clone(),
+                        completed: index,
+                        total,
+                        percent: pre_pct,
+                        message: format!("Downloading {} ({}/{})…", file.title, index + 1, total),
+                    },
+                );
+            }
+            DownloadProgressTarget::ServerCreate { app, server_id, start_pct, end_pct } => {
+                let span = end_pct.saturating_sub(start_pct) as usize;
+                let pct = start_pct.saturating_add(if total > 0 { ((index * span) / total) as u8 } else { span as u8 });
+                emit_server_create_progress(
+                    app,
+                    server_id,
+                    "mods",
+                    pct,
+                    &format!("Downloading mod {} ({}/{})…", file.title, index + 1, total),
+                );
+            }
+            DownloadProgressTarget::None => {}
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| format!("Could not read {}: {}", file.title, error))?;
-        if bytes.len() as u64 > MAX_MOD_FILE_SIZE {
-            return Err(format!("{} is larger than the 256 MB download limit", file.title));
+
+        let mut last_error = String::new();
+        let mut downloaded_bytes: Option<Vec<u8>> = None;
+
+        for attempt in 1..=MAX_ATTEMPTS {
+            if attempt > 1 {
+                // Force a clean TCP/TLS socket on retry so stale keep-alive connections cannot fail repeatedly
+                if let Ok(rebuilt) = fresh_download_client() {
+                    client = rebuilt;
+                }
+                let delay_ms = 600u64 * (1u64 << (attempt - 2));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+
+            let response = match client
+                .get(url.clone())
+                .header(reqwest::header::CONNECTION, "close")
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(error) => {
+                    last_error = format!("Could not download {}: {}", file.title, error);
+                    continue;
+                }
+            };
+
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status.is_server_error()
+            {
+                let retry_after_secs = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .min(10);
+                last_error = format!(
+                    "Modrinth CDN returned HTTP {} for {} (attempt {}/{})",
+                    status.as_u16(),
+                    file.title,
+                    attempt,
+                    MAX_ATTEMPTS
+                );
+                if retry_after_secs > 0 && attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
+                }
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(format!(
+                    "Modrinth download failed for {} (HTTP {})",
+                    file.title,
+                    status.as_u16()
+                ));
+            }
+
+            if response.content_length().is_some_and(|size| size > MAX_MOD_FILE_SIZE) {
+                return Err(format!("{} is larger than the 256 MB download limit", file.title));
+            }
+
+            match response.bytes().await {
+                Ok(bytes) => {
+                    if bytes.len() as u64 > MAX_MOD_FILE_SIZE {
+                        return Err(format!(
+                            "{} is larger than the 256 MB download limit",
+                            file.title
+                        ));
+                    }
+                    if bytes.is_empty() {
+                        last_error = format!(
+                            "Received empty file while downloading {} (attempt {}/{})",
+                            file.title, attempt, MAX_ATTEMPTS
+                        );
+                        continue;
+                    }
+                    downloaded_bytes = Some(bytes.to_vec());
+                    break;
+                }
+                Err(error) => {
+                    last_error = format!("Could not read {}: {}", file.title, error);
+                    continue;
+                }
+            }
         }
+
+        let bytes = downloaded_bytes.ok_or_else(|| {
+            if last_error.is_empty() {
+                format!("Could not download {} after {} attempts", file.title, MAX_ATTEMPTS)
+            } else {
+                format!("{} (after {} attempts)", last_error, MAX_ATTEMPTS)
+            }
+        })?;
+
         std::fs::write(&destination, bytes)
             .map_err(|error| format!("Could not save {}: {}", file.file_name, error))?;
+
+        let done_count = index + 1;
+        let done_pct = if total > 0 { ((done_count * 100) / total).min(100) as u8 } else { 100 };
+        match progress {
+            DownloadProgressTarget::Modpack { app, pack_id } => {
+                let _ = app.emit(
+                    "modpack-download-progress",
+                    ModpackDownloadProgressPayload {
+                        pack_id: pack_id.to_string(),
+                        stage: if done_count == total { "complete" } else { "downloading" }.to_string(),
+                        current_file: file.title.clone(),
+                        completed: done_count,
+                        total,
+                        percent: done_pct,
+                        message: if done_count == total {
+                            format!("Downloaded {} mod{}", total, if total == 1 { "" } else { "s" })
+                        } else {
+                            format!("Downloaded {} ({}/{})", file.title, done_count, total)
+                        },
+                    },
+                );
+            }
+            DownloadProgressTarget::ServerCreate { app, server_id, start_pct, end_pct } => {
+                let span = end_pct.saturating_sub(start_pct) as usize;
+                let pct = start_pct.saturating_add(if total > 0 { ((done_count * span) / total) as u8 } else { span as u8 });
+                emit_server_create_progress(
+                    app,
+                    server_id,
+                    "mods",
+                    pct,
+                    &format!("Downloaded mod {} ({}/{})", file.title, done_count, total),
+                );
+            }
+            DownloadProgressTarget::None => {}
+        }
     }
     Ok(())
 }
@@ -3268,28 +4599,78 @@ async fn search_modrinth_mods_cmd(
     query: String,
     minecraft_version: String,
     loader: String,
+    category: Option<String>,
+    side: Option<String>,
+    sort: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
 ) -> Result<Vec<ModrinthProjectHit>, String> {
     validate_minecraft_version(&minecraft_version)?;
     if !is_modrinth_loader(&loader) {
         return Err("Choose Fabric, Forge, NeoForge, or Quilt to search server mods".to_string());
     }
     let query = query.trim();
-    if query.is_empty() || query.len() > 120 {
-        return Err("Search text must be between 1 and 120 characters".to_string());
+    if query.len() > 120 {
+        return Err("Search text must be at most 120 characters".to_string());
     }
-    let facets = serde_json::to_string(&vec![
+
+    let mut facet_groups = vec![
         vec!["project_type:mod".to_string()],
         vec![format!("versions:{}", minecraft_version)],
         vec![format!("categories:{}", loader)],
-    ])
-    .map_err(|error| error.to_string())?;
+    ];
+
+    match side.as_deref() {
+        Some("required") => facet_groups.push(vec!["server_side:required".to_string()]),
+        Some("optional") => facet_groups.push(vec!["server_side:optional".to_string()]),
+        Some("both") => {
+            facet_groups.push(vec!["server_side:required".to_string()]);
+            facet_groups.push(vec!["client_side:required".to_string(), "client_side:optional".to_string()]);
+        }
+        _ => facet_groups.push(vec![
+            "server_side:required".to_string(),
+            "server_side:optional".to_string(),
+        ]),
+    }
+
+    if let Some(cat) = category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "all")
+    {
+        if cat.len() <= 40 && cat.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            facet_groups.push(vec![format!("categories:{}", cat)]);
+        }
+    }
+
+    let index = match sort.as_deref() {
+        Some("downloads") => "downloads",
+        Some("updated") => "updated",
+        Some("newest") => "newest",
+        Some("follows") => "follows",
+        _ => {
+            if query.is_empty() {
+                "downloads"
+            } else {
+                "relevance"
+            }
+        }
+    };
+
+    let page_limit = limit.unwrap_or(50).clamp(12, 100);
+    let page_offset = offset.unwrap_or(0).min(5000);
+    let limit_str = page_limit.to_string();
+    let offset_str = page_offset.to_string();
+
+    let facets = serde_json::to_string(&facet_groups).map_err(|error| error.to_string())?;
     let response = modrinth_client()?
         .get("https://api.modrinth.com/v2/search")
         .query(&[
             ("query", query),
             ("facets", facets.as_str()),
-            ("limit", "40"),
-            ("index", "relevance"),
+            ("limit", limit_str.as_str()),
+            ("offset", offset_str.as_str()),
+            ("index", index),
         ])
         .send()
         .await
@@ -3304,8 +4685,8 @@ async fn search_modrinth_mods_cmd(
             if !is_server_compatible_hit(&hit, &minecraft_version, &loader) {
                 return None;
             }
-            let client_side = hit.client_side?;
-            let server_side = hit.server_side?;
+            let client_side = hit.client_side.unwrap_or_else(|| "optional".to_string());
+            let server_side = hit.server_side.unwrap_or_else(|| "optional".to_string());
             Some(ModrinthProjectHit {
                 project_id: hit.project_id,
                 title: hit.title,
@@ -3371,13 +4752,14 @@ async fn prepare_server_directory_cmd(
     std::fs::create_dir_all(&server_dir)
         .map_err(|error| format!("Could not create server folder: {}", error))?;
     if !files.is_empty() {
-        download_mod_files(&server_dir.join("mods"), &files).await?;
+        download_mod_files(&server_dir.join("mods"), &files, DownloadProgressTarget::None).await?;
     }
     Ok(server_dir.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
 async fn create_modpack_folder_cmd(
+    app: AppHandle,
     name: String,
     minecraft_version: String,
     loader: String,
@@ -3399,7 +4781,13 @@ async fn create_modpack_folder_cmd(
     std::fs::create_dir(&pack_dir)
         .map_err(|error| format!("Could not create modpack folder: {}", error))?;
     let mods_dir = pack_dir.join("mods");
-    download_mod_files(&mods_dir, &files).await?;
+    let new_id = Uuid::new_v4().to_string();
+    download_mod_files(
+        &mods_dir,
+        &files,
+        DownloadProgressTarget::Modpack { app: &app, pack_id: &new_id },
+    )
+    .await?;
     let icon_data = if let Some(bytes) = icon.as_deref() {
         std::fs::write(pack_dir.join("icon.png"), bytes)
             .map_err(|error| format!("Could not save the modpack icon: {}", error))?;
@@ -3412,8 +4800,9 @@ async fn create_modpack_folder_cmd(
     };
 
     let record = ModpackFolderRecord {
-        id: Uuid::new_v4().to_string(),
+        id: new_id,
         name: name.trim().to_string(),
+        description: None,
         minecraft_version,
         loader,
         loader_version,
@@ -3431,17 +4820,24 @@ async fn create_modpack_folder_cmd(
 
 #[tauri::command]
 async fn update_modpack_folder_cmd(
+    app: AppHandle,
     pack_id: String,
-    files: Vec<ModrinthDownloadFile>,
+    mut files: Vec<ModrinthDownloadFile>,
 ) -> Result<ModpackFolderRecord, String> {
     let base_dir = modpack_base_dir()?;
     let (pack_dir, mut record) = find_modpack_by_id(&base_dir, &pack_id)?;
-    if files.iter().any(|file| {
-        file.loader != record.loader || !matches!(file.server_side.as_str(), "required" | "optional")
-    }) {
+    for file in &mut files {
+        if file.loader.trim().is_empty() {
+            file.loader = record.loader.clone();
+        }
+        if file.server_side.trim().is_empty() || file.server_side == "unknown" {
+            file.server_side = "optional".to_string();
+        }
+    }
+    if files.iter().any(|file| !file.loader.eq_ignore_ascii_case(&record.loader)) {
         return Err("The selected mods must support this modpack's server loader".to_string());
     }
-    replace_modpack_mods(&pack_dir, &files).await?;
+    replace_modpack_mods(&pack_dir, &files, Some(&app), Some(&pack_id)).await?;
     record.mods = files.iter().map(modpack_mod_record).collect();
     record.path = pack_dir.to_string_lossy().into_owned();
     let metadata = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
@@ -3509,7 +4905,7 @@ async fn restore_modpack_folders_cmd(
             path
         };
 
-        replace_modpack_mods(&pack_dir, &files).await?;
+        replace_modpack_mods(&pack_dir, &files, None, None).await?;
         if let Some(icon) = record.icon.as_deref() {
             let encoded = icon.strip_prefix("data:image/png;base64,")
                 .ok_or_else(|| format!("Modpack {} has an invalid icon", record.name))?;
@@ -3591,10 +4987,36 @@ async fn create_server(
             .map_err(|error| format!("Could not create server folder: {}", error))?;
     }
 
+    emit_server_create_progress(
+        &app,
+        &config.id,
+        "core",
+        20,
+        &format!("Downloading & installing {} {} server core…", config.server_type.to_uppercase(), config.version),
+    );
     let (server_jar, server_launch_args) = install_server_core(&config, &server_dir).await?;
     let installed_server_jar = server_jar.clone();
     if !files.is_empty() {
-        download_mod_files(&server_dir.join("mods"), &files).await?;
+        emit_server_create_progress(
+            &app,
+            &config.id,
+            "mods",
+            55,
+            &format!("Downloading {} mod{}…", files.len(), if files.len() == 1 { "" } else { "s" }),
+        );
+        download_mod_files(
+            &server_dir.join("mods"),
+            &files,
+            DownloadProgressTarget::ServerCreate {
+                app: &app,
+                server_id: &config.id,
+                start_pct: 55,
+                end_pct: 92,
+            },
+        )
+        .await?;
+    } else {
+        emit_server_create_progress(&app, &config.id, "finalizing", 85, "Configuring server properties & EULA…");
     }
     if let Some(bytes) = server_icon.as_deref() {
         write_server_icon(&server_dir, bytes)?;
@@ -3604,6 +5026,8 @@ async fn create_server(
     if server_icon.is_some() {
         native_config.icon = Some("server-icon.png".to_string());
     }
+    emit_server_create_progress(&app, &id, "finalizing", 95, "Saving server configuration…");
+    server_extras::ensure_eula_accepted(&server_dir)?;
     write_server_properties(&server_dir, &native_config)?;
     {
         let mut servers = state.servers.lock().unwrap();
@@ -3620,7 +5044,290 @@ async fn create_server(
 
     let servers = state.servers.lock().unwrap().clone();
     let _ = app.emit("servers-updated", &servers);
+    emit_server_create_progress(&app, &id, "complete", 100, "Server ready!");
     Ok(installed_server_jar)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MaterializedServerResult {
+    pub id: String,
+    pub server_dir: String,
+    pub server_jar: String,
+    pub synced: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+async fn materialize_shared_server_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut config: ServerCreateRequest,
+    shared_owner: Option<String>,
+) -> Result<MaterializedServerResult, String> {
+    let id = config.id.clone();
+
+    // If already registered locally in Rust and the folder/core exist, just pull latest changes and return
+    let existing_local = {
+        let servers = state.servers.lock().unwrap();
+        servers.get(&id).cloned()
+    };
+
+    if let Some(existing) = existing_local {
+        let existing_dir = PathBuf::from(&existing.server_dir);
+        let has_core = !existing.server_launch_args.is_empty()
+            || existing_dir.join(&existing.server_jar).is_file();
+        if existing_dir.is_dir() && has_core {
+            let mut sync_msg = "Shared server is ready locally.".to_string();
+            if existing.git_repo_url.as_deref().map(str::trim).unwrap_or("").len() > 0 {
+                let creds = GitSync::resolve_credentials(&state, &existing);
+                let cfg_clone = existing.clone();
+                if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || -> Result<String> {
+                    let repo = GitManager::ensure_repo(
+                        Path::new(&cfg_clone.server_dir),
+                        cfg_clone.git_repo_url.as_deref(),
+                        &cfg_clone.git_branch,
+                        &cfg_clone.git_ignored_paths,
+                    )?;
+                    GitManager::pull(&repo, creds.as_ref(), &cfg_clone.git_branch)
+                })
+                .await
+                {
+                    sync_msg = msg;
+                }
+            }
+            let _ = server_extras::ensure_eula_accepted(&existing_dir);
+            return Ok(MaterializedServerResult {
+                id,
+                server_dir: existing.server_dir,
+                server_jar: existing.server_jar,
+                synced: true,
+                message: sync_msg,
+            });
+        }
+    }
+
+    // Choose a real local folder on this machine if server_dir is a virtual "Shared/..." path or not absolute
+    let raw_dir = PathBuf::from(&config.server_dir);
+    let server_dir = if raw_dir.is_absolute()
+        && !config.server_dir.replace('\\', "/").starts_with("Shared/")
+    {
+        raw_dir
+    } else {
+        let base = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ShulkerSync Servers");
+        let owner_slug = shared_owner
+            .as_deref()
+            .unwrap_or("shared")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect::<String>();
+        let name_slug = config
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect::<String>();
+        let short_id: String = id.chars().rev().take(6).collect::<String>().chars().rev().collect();
+        let folder_name = format!(
+            "shared-{}-{}-{}",
+            owner_slug.trim_matches('-'),
+            name_slug.trim_matches('-').chars().take(24).collect::<String>(),
+            short_id
+        );
+        base.join(folder_name)
+    };
+
+    std::fs::create_dir_all(&server_dir)
+        .map_err(|e| format!("Could not create shared server folder {}: {}", server_dir.display(), e))?;
+    config.server_dir = server_dir.to_string_lossy().into_owned();
+    ServerManager::emit_launch_progress(
+        &app,
+        &id,
+        "cloning",
+        25,
+        "Downloading shared world, mods, cover icon & settings from GitHub…",
+    );
+
+    // Clone / pull owner's GitHub repository if configured
+    let mut synced = false;
+    let mut sync_msg = "Prepared local shared server folder.".to_string();
+    let repo_url_opt = config
+        .git
+        .repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|s| s.to_string());
+    if let Some(repo_url) = repo_url_opt {
+        let branch = if config.git.branch.trim().is_empty() {
+            "main".to_string()
+        } else {
+            config.git.branch.trim().to_string()
+        };
+        let ignored_paths = config.git.ignored_paths.clone();
+        let dir_clone = server_dir.clone();
+        let creds = read_github_token(&state).ok().and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(GitCredentials {
+                    username: "x-access-token".to_string(),
+                    token: trimmed,
+                })
+            }
+        });
+        match tokio::task::spawn_blocking(move || -> Result<String> {
+            let repo = GitManager::ensure_repo(
+                &dir_clone,
+                Some(repo_url.as_str()),
+                &branch,
+                &ignored_paths,
+            )?;
+            GitManager::pull(&repo, creds.as_ref(), &branch)
+        })
+        .await
+        {
+            Ok(Ok(msg)) => {
+                synced = true;
+                sync_msg = msg;
+            }
+            Ok(Err(err)) => {
+                sync_msg = format!("Git pull note: {}", err);
+            }
+            Err(err) => {
+                sync_msg = format!("Git pull task note: {}", err);
+            }
+        }
+    }
+
+    // Download server core JAR if not included in the synced repository (since server.jar is gitignored)
+    let mut server_jar = if server_dir.join("server.jar").is_file() {
+        "server.jar".to_string()
+    } else {
+        String::new()
+    };
+    let mut server_launch_args = Vec::new();
+    if server_jar.is_empty() {
+        ServerManager::emit_launch_progress(
+            &app,
+            &id,
+            "downloading_core",
+            62,
+            &format!("Downloading Minecraft {} ({}) server core…", config.version, config.server_type),
+        );
+        let (installed_jar, launch_args) = install_server_core(&config, &server_dir).await?;
+        server_jar = installed_jar;
+        server_launch_args = launch_args;
+    }
+
+    ServerManager::emit_launch_progress(
+        &app,
+        &id,
+        "applying_manifest",
+        88,
+        "Applying synced server manifest, EULA & properties…",
+    );
+    server_extras::ensure_eula_accepted(&server_dir)?;
+    let mut temp_native = config.into_server_config(server_jar.clone(), server_launch_args);
+    server_extras::apply_server_manifest_to_config(&server_dir, &mut temp_native);
+    if !server_dir.join("server.properties").exists() {
+        let _ = write_server_properties(&server_dir, &temp_native);
+    }
+
+    {
+        let mut servers = state.servers.lock().unwrap();
+        servers.insert(id.clone(), temp_native.clone());
+    }
+    {
+        let mut statuses = state.statuses.lock().unwrap();
+        statuses.entry(id.clone()).or_insert_with(|| ServerStatus {
+            id: id.clone(),
+            state: ServerState::Stopped,
+            pid: None,
+            start_time: None,
+            uptime_secs: None,
+            players_online: 0,
+            max_players: temp_native.max_players,
+            motd: temp_native.motd.clone(),
+            tps: None,
+            memory_usage_mb: None,
+            cpu_usage: None,
+            sync_status: SyncStatus::Idle,
+            last_sync: None,
+            sync_error: None,
+            last_exit_code: None,
+            crash_reason: None,
+            crash_details: None,
+        });
+    }
+
+    persist_servers(&state).await.map_err(|e| e.to_string())?;
+    let all_servers = state.servers.lock().unwrap().clone();
+    let _ = app.emit("servers-updated", &all_servers);
+
+    Ok(MaterializedServerResult {
+        id,
+        server_dir: temp_native.server_dir,
+        server_jar,
+        synced,
+        message: sync_msg,
+    })
+}
+
+#[tauri::command]
+async fn apply_modpack_to_server_cmd(
+    state: State<'_, AppState>,
+    pack_id: String,
+    server_id: String,
+) -> Result<usize, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "applying a modpack")?;
+    let server_dir = {
+        let servers = state.servers.lock().unwrap();
+        servers
+            .get(&server_id)
+            .map(|s| PathBuf::from(&s.server_dir))
+            .ok_or_else(|| format!("Server not found: {}", server_id))?
+    };
+    tokio::task::spawn_blocking(move || server_extras::apply_modpack_to_server(&pack_id, &server_dir))
+        .await
+        .map_err(|e| format!("Apply modpack task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn github_send_friend_request_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    target_username: String,
+) -> Result<github_social::FriendRecord, String> {
+    github_social::send_friend_request(&state, repository_full_name, target_username).await
+}
+
+#[tauri::command]
+async fn github_list_incoming_friend_requests_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+) -> Result<Vec<github_social::IncomingFriendRequest>, String> {
+    github_social::list_incoming_friend_requests(&state, repository_full_name).await
+}
+
+#[tauri::command]
+async fn github_accept_friend_request_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    request: github_social::IncomingFriendRequest,
+) -> Result<Vec<github_social::FriendRecord>, String> {
+    github_social::accept_friend_request(&state, repository_full_name, request).await
+}
+
+#[tauri::command]
+async fn github_decline_friend_request_cmd(
+    state: State<'_, AppState>,
+    invitation_id: Option<u64>,
+) -> Result<(), String> {
+    github_social::decline_friend_request(&state, invitation_id).await
 }
 
 #[tauri::command]
@@ -3628,7 +5335,12 @@ async fn update_server(
     app: AppHandle,
     state: State<'_, AppState>,
     config: ServerCreateRequest,
+    server_icon: Option<Vec<u8>>,
 ) -> Result<(), String> {
+    check_server_acl(&state, &config.id, |p| p.can_edit_config_mods, "editing server settings")?;
+    if let Some(bytes) = server_icon.as_deref() {
+        validate_server_icon(bytes)?;
+    }
     let (previous, updated) = {
         let servers = state.servers.lock().unwrap();
         let current = servers
@@ -3642,12 +5354,18 @@ async fn update_server(
         {
             return Err("Changing the server folder or core requires creating a new server".to_string());
         }
-        let updated = config.into_server_config(
+        let mut updated = config.into_server_config(
             current.server_jar.clone(),
             current.server_launch_args.clone(),
         );
+        if server_icon.is_some() {
+            updated.icon = Some("server-icon.png".to_string());
+        }
         (current, updated)
     };
+    if let Some(bytes) = server_icon.as_deref() {
+        write_server_icon(Path::new(&updated.server_dir), bytes)?;
+    }
     write_server_properties(Path::new(&updated.server_dir), &updated)?;
     {
         let mut servers = state.servers.lock().unwrap();
@@ -3723,6 +5441,7 @@ async fn start_server_cmd(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<(), String> {
+    check_server_acl(&state, &server_id, |p| p.can_start_stop, "starting this server")?;
     ServerManager::start_server(app, state, server_id).await.map_err(|e| e.to_string())
 }
 
@@ -3732,6 +5451,7 @@ async fn stop_server_cmd(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<(), String> {
+    check_server_acl(&state, &server_id, |p| p.can_start_stop, "stopping this server")?;
     ServerManager::stop_server(app, state, server_id).await.map_err(|e| e.to_string())
 }
 
@@ -3741,6 +5461,7 @@ async fn restart_server_cmd(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<(), String> {
+    check_server_acl(&state, &server_id, |p| p.can_start_stop, "restarting this server")?;
     ServerManager::restart_server(app, state, server_id).await.map_err(|e| e.to_string())
 }
 
@@ -3750,6 +5471,7 @@ async fn send_command_cmd(
     server_id: String,
     command: String,
 ) -> Result<(), String> {
+    check_server_acl(&state, &server_id, |p| p.can_start_stop, "sending console commands")?;
     ServerManager::send_command(state, server_id, command).await.map_err(|e| e.to_string())
 }
 
@@ -3759,7 +5481,9 @@ async fn manual_sync_cmd(
     state: State<'_, AppState>,
     server_id: String,
     direction: SyncDirection,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    ensure_cloud_allowed(&state)?;
+    check_server_acl(&state, &server_id, |p| p.can_sync_world, "syncing world files")?;
     GitSync::manual_sync(app, state, server_id, direction).await.map_err(|e| e.to_string())
 }
 
@@ -3768,6 +5492,8 @@ async fn get_git_status_cmd(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<Vec<GitFileStatus>, String> {
+    ensure_cloud_allowed(&state)?;
+    check_server_acl(&state, &server_id, |p| p.can_sync_world || p.can_view_logs, "viewing sync status")?;
     GitSync::get_git_status(state, server_id).await.map_err(|e| e.to_string())
 }
 
@@ -3888,7 +5614,7 @@ async fn suggest_server_directory_cmd(name: String) -> Result<String, String> {
     Ok(candidate.to_string_lossy().to_string())
 }
 
-async fn persist_servers(state: &AppState) -> Result<()> {
+pub(crate) async fn persist_servers(state: &AppState) -> Result<()> {
     let servers = state.servers.lock().unwrap();
     let config_dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -3914,6 +5640,661 @@ fn load_servers(state: &AppState) -> Result<()> {
     Ok(())
 }
 
+// ==================== Extended Management Commands ====================
+
+#[tauri::command]
+async fn open_folder_cmd(path: String) -> Result<(), String> {
+    server_extras::open_local_folder(&path)
+}
+
+#[tauri::command]
+async fn list_server_files_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+    relative_path: Option<String>,
+) -> Result<Vec<server_extras::ServerFileEntry>, String> {
+    check_server_acl(
+        &state,
+        &server_id,
+        |p| p.can_edit_config_mods || p.can_view_logs || p.can_sync_world,
+        "browsing server files",
+    )?;
+    server_extras::list_server_files(&state, &server_id, relative_path)
+}
+
+#[tauri::command]
+async fn accept_server_eula_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<bool, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods || p.can_start_stop, "accepting server EULA")?;
+    let dir = {
+        let servers = state.servers.lock().unwrap();
+        let cfg = servers.get(&server_id).ok_or_else(|| "Server not found".to_string())?;
+        PathBuf::from(&cfg.server_dir)
+    };
+    server_extras::ensure_eula_accepted(&dir)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn check_server_eula_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<bool, String> {
+    let dir = {
+        let servers = state.servers.lock().unwrap();
+        let cfg = servers.get(&server_id).ok_or_else(|| "Server not found".to_string())?;
+        PathBuf::from(&cfg.server_dir)
+    };
+    Ok(server_extras::is_eula_accepted(&dir))
+}
+
+#[tauri::command]
+async fn duplicate_server_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    new_name: Option<String>,
+) -> Result<ServerConfig, String> {
+    server_extras::duplicate_server(&app, &state, &server_id, new_name).await
+}
+
+#[tauri::command]
+async fn read_server_properties_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<HashMap<String, String>, String> {
+    server_extras::read_server_properties(&state, &server_id)
+}
+
+#[tauri::command]
+async fn save_server_properties_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    properties: HashMap<String, String>,
+) -> Result<ServerConfig, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "saving server.properties")?;
+    server_extras::save_server_properties(&app, &state, &server_id, properties).await
+}
+
+#[tauri::command]
+async fn get_server_players_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<server_extras::ServerPlayerRecord>, String> {
+    server_extras::collect_server_players(&state, &server_id)
+}
+
+#[tauri::command]
+async fn inspect_player_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+    username: String,
+) -> Result<server_extras::ServerPlayerRecord, String> {
+    server_extras::inspect_player(&state, &server_id, &username).await
+}
+
+#[tauri::command]
+async fn player_action_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    username: String,
+    action: String,
+    value: Option<String>,
+    reason: Option<String>,
+) -> Result<String, String> {
+    check_server_acl(&state, &server_id, |p| p.can_start_stop || p.can_edit_config_mods, "managing players")?;
+    server_extras::execute_player_action(
+        &app,
+        &state,
+        &server_id,
+        &username,
+        &action,
+        value,
+        reason,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn list_modpack_mods_disk_cmd(
+    pack_id: String,
+) -> Result<Vec<server_extras::ModpackDiskModEntry>, String> {
+    server_extras::list_modpack_mods_disk(&pack_id)
+}
+
+#[tauri::command]
+async fn toggle_modpack_mod_cmd(
+    pack_id: String,
+    file_name: String,
+    enabled: bool,
+) -> Result<Vec<server_extras::ModpackDiskModEntry>, String> {
+    server_extras::toggle_modpack_mod(&pack_id, &file_name, enabled)
+}
+
+#[tauri::command]
+async fn remove_modpack_mod_cmd(
+    pack_id: String,
+    file_name: String,
+) -> Result<ModpackFolderRecord, String> {
+    server_extras::remove_modpack_mod(&pack_id, &file_name)
+}
+
+#[tauri::command]
+async fn get_modrinth_project_details_cmd(
+    project_id: String,
+    minecraft_version: String,
+    loader: String,
+) -> Result<server_extras::ModrinthProjectDetails, String> {
+    server_extras::fetch_modrinth_project_details(&project_id, &minecraft_version, &loader).await
+}
+
+#[tauri::command]
+async fn update_modpack_metadata_cmd(
+    pack_id: String,
+    name: String,
+    description: Option<String>,
+    icon: Option<Vec<u8>>,
+) -> Result<ModpackFolderRecord, String> {
+    server_extras::update_modpack_metadata(&pack_id, name, description, icon)
+}
+
+#[tauri::command]
+async fn duplicate_modpack_cmd(pack_id: String) -> Result<ModpackFolderRecord, String> {
+    server_extras::duplicate_modpack(&pack_id)
+}
+
+#[tauri::command]
+async fn delete_modpack_cmd(pack_id: String) -> Result<(), String> {
+    server_extras::delete_modpack(&pack_id)
+}
+
+#[tauri::command]
+async fn github_get_oauth_client_id_cmd() -> Result<Option<String>, String> {
+    Ok(server_extras::get_saved_oauth_client_id())
+}
+
+#[tauri::command]
+async fn github_set_oauth_client_id_cmd(client_id: Option<String>) -> Result<Option<String>, String> {
+    server_extras::save_oauth_client_id(client_id)?;
+    Ok(server_extras::get_saved_oauth_client_id())
+}
+
+#[tauri::command]
+async fn github_start_device_flow_cmd(
+    client_id: Option<String>,
+) -> Result<server_extras::GithubDeviceFlowStart, String> {
+    server_extras::start_github_device_flow(client_id).await
+}
+
+#[tauri::command]
+async fn github_poll_device_flow_cmd(
+    state: State<'_, AppState>,
+    client_id: String,
+    device_code: String,
+) -> Result<server_extras::GithubDevicePollResult, String> {
+    server_extras::poll_github_device_flow(&state, client_id, device_code).await
+}
+
+#[tauri::command]
+async fn github_create_private_repo_cmd(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<StorageRepoInitResult, String> {
+    server_extras::create_and_init_private_vault_repo(&state, name).await
+}
+
+#[tauri::command]
+async fn save_modpack_manifest_file_cmd(
+    file_path: String,
+    content: String,
+) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Export path cannot be empty.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create export directory: {}", e))?;
+        }
+    }
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Could not write modpack manifest: {}", e))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn github_share_modpack_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    target_username: String,
+    manifest: serde_json::Value,
+    message: Option<String>,
+) -> Result<github_social::SharedModpackShare, String> {
+    github_social::share_modpack_with_friend(
+        &state,
+        repository_full_name,
+        target_username,
+        manifest,
+        message,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn github_list_incoming_shared_modpacks_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+) -> Result<Vec<github_social::SharedModpackShare>, String> {
+    github_social::list_incoming_shared_modpacks(&state, repository_full_name).await
+}
+
+#[tauri::command]
+async fn github_respond_shared_modpack_cmd(
+    state: State<'_, AppState>,
+    repository_full_name: String,
+    share_id: String,
+    decision: String,
+) -> Result<(), String> {
+    github_social::respond_shared_modpack(&state, repository_full_name, share_id, decision).await
+}
+
+#[tauri::command]
+async fn fetch_modrinth_project_icons_cmd(
+    project_ids: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in project_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            continue;
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let client = modrinth_client()?;
+    let mut icons: HashMap<String, String> = HashMap::new();
+
+    for chunk in unique.chunks(100) {
+        let ids_json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
+        let response = match client
+            .get("https://api.modrinth.com/v2/projects")
+            .query(&[("ids", ids_json)])
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => continue,
+        };
+        if let Ok(items) = response.json::<Vec<serde_json::Value>>().await {
+            for item in items {
+                if let (Some(id), Some(icon_url)) = (
+                    item.get("id").and_then(|v| v.as_str()),
+                    item.get("icon_url").and_then(|v| v.as_str()),
+                ) {
+                    if !icon_url.is_empty() {
+                        icons.insert(id.to_string(), icon_url.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(icons)
+}
+
+#[tauri::command]
+async fn test_duckdns_cmd(
+    domain: String,
+    current_ip: Option<String>,
+    token: Option<String>,
+    port: u16,
+    auto_upnp: bool,
+) -> Result<tunnel::DuckDnsUpdateResult, String> {
+    let mut res =
+        tunnel::verify_or_update_duckdns(&domain, current_ip.as_deref(), token.as_deref()).await?;
+    if auto_upnp {
+        match tokio::task::spawn_blocking(move || tunnel::try_upnp_port_forward(port)).await {
+            Ok(Ok(msg)) => res.upnp_message = Some(msg),
+            Ok(Err(err)) => res.upnp_message = Some(format!("UPnP: {}", err)),
+            Err(_) => {}
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn start_server_tunnel_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    mode: String,
+    domain: Option<String>,
+    current_ip: Option<String>,
+    token: Option<String>,
+    port: u16,
+    auto_upnp: Option<bool>,
+) -> Result<tunnel::ServerTunnelStatus, String> {
+    match mode.trim().to_lowercase().as_str() {
+        "playit" => state.tunnel_manager.start_playit(app, server_id).await,
+        "duckdns" => {
+            state
+                .tunnel_manager
+                .start_duckdns(
+                    app,
+                    server_id,
+                    domain.unwrap_or_default(),
+                    current_ip,
+                    token,
+                    port,
+                    auto_upnp.unwrap_or(true),
+                )
+                .await
+        }
+        _ => {
+            state.tunnel_manager.stop_tunnel(Some(&app), &server_id).await;
+            Ok(tunnel::ServerTunnelStatus {
+                server_id,
+                mode: "local".to_string(),
+                running: false,
+                public_address: None,
+                claim_url: None,
+                upnp_mapped: false,
+                last_message: Some("Local mode active.".to_string()),
+                last_error: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn stop_server_tunnel_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<(), String> {
+    state.tunnel_manager.stop_tunnel(Some(&app), &server_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_server_tunnel_statuses_cmd(
+    state: State<'_, AppState>,
+) -> Result<HashMap<String, tunnel::ServerTunnelStatus>, String> {
+    Ok(state.tunnel_manager.list_statuses())
+}
+
+const GITHUB_RELEASES_REPO: &str = "mtpssss/ShulkerSync";
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateInfo {
+    update_available: bool,
+    current_version: String,
+    latest_version: String,
+    release_name: String,
+    release_notes: String,
+    release_url: String,
+    msi_download_url: Option<String>,
+    msi_file_name: Option<String>,
+    msi_size: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateProgress {
+    percent: u8,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    message: String,
+}
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+async fn check_app_update_cmd() -> Result<AppUpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let client = modrinth_client()?;
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        GITHUB_RELEASES_REPO
+    );
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not check GitHub for updates: {}", e))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(AppUpdateInfo {
+            update_available: false,
+            current_version: current_version.clone(),
+            latest_version: current_version,
+            release_name: "No releases published yet".to_string(),
+            release_notes: String::new(),
+            release_url: format!("https://github.com/{}/releases", GITHUB_RELEASES_REPO),
+            msi_download_url: None,
+            msi_file_name: None,
+            msi_size: 0,
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases API returned HTTP {}", resp.status().as_u16()));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Could not parse GitHub release metadata: {}", e))?;
+
+    let tag_name = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current_version)
+        .to_string();
+    let latest_clean = tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let release_name = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tag_name)
+        .to_string();
+    let release_notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://github.com/{}/releases/latest", GITHUB_RELEASES_REPO));
+
+    let msi_asset = json
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n.to_lowercase().ends_with(".msi"))
+            })
+        });
+
+    let msi_download_url = msi_asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string());
+    let msi_file_name = msi_asset
+        .and_then(|a| a.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string());
+    let msi_size = msi_asset
+        .and_then(|a| a.get("size"))
+        .and_then(|s| s.as_u64())
+        .unwrap_or(0);
+
+    let update_available = parse_semver_tuple(&latest_clean) > parse_semver_tuple(&current_version)
+        && msi_download_url.is_some();
+
+    Ok(AppUpdateInfo {
+        update_available,
+        current_version,
+        latest_version: latest_clean,
+        release_name,
+        release_notes,
+        release_url,
+        msi_download_url,
+        msi_file_name,
+        msi_size,
+    })
+}
+
+#[tauri::command]
+async fn install_app_update_cmd(
+    app: AppHandle,
+    download_url: String,
+    file_name: String,
+) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(download_url.trim())
+        .map_err(|e| format!("Invalid update URL: {}", e))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let allowed = host == "github.com"
+        || host.ends_with(".githubusercontent.com");
+    if parsed.scheme() != "https" || !allowed {
+        return Err("Refusing update download from untrusted host.".to_string());
+    }
+
+    let safe_name: String = file_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let final_name = if safe_name.to_lowercase().ends_with(".msi") {
+        safe_name
+    } else {
+        "ShulkerSync-update.msi".to_string()
+    };
+
+    let updates_dir = std::env::temp_dir().join("ShulkerSync-Updates");
+    std::fs::create_dir_all(&updates_dir)
+        .map_err(|e| format!("Could not create temp update folder: {}", e))?;
+    let msi_path = updates_dir.join(&final_name);
+
+    let _ = app.emit(
+        "app-update-progress",
+        AppUpdateProgress {
+            percent: 2,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            message: format!("Connecting to GitHub for {}…", final_name),
+        },
+    );
+
+    let client = modrinth_client()?;
+    let mut response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("Could not download update MSI: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("Update MSI download failed: {}", e))?;
+
+    let total_bytes = response.content_length().unwrap_or(0);
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_pct: u8 = 0;
+    let mut file = tokio::fs::File::create(&msi_path)
+        .await
+        .map_err(|e| format!("Could not create installer file: {}", e))?;
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Error reading update installer stream: {}", e))?
+    {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Error saving update installer: {}", e))?;
+        downloaded_bytes += chunk.len() as u64;
+        let pct = if total_bytes > 0 {
+            ((downloaded_bytes * 100) / total_bytes).min(99) as u8
+        } else {
+            50
+        };
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = app.emit(
+                "app-update-progress",
+                AppUpdateProgress {
+                    percent: pct,
+                    downloaded_bytes,
+                    total_bytes,
+                    message: format!("Downloading {} ({}%)…", final_name, pct),
+                },
+            );
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Could not finalize installer file: {}", e))?;
+    drop(file);
+
+    let _ = app.emit(
+        "app-update-progress",
+        AppUpdateProgress {
+            percent: 100,
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            message: "Launching MSI installer…".to_string(),
+        },
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("msiexec")
+            .arg("/i")
+            .arg(&msi_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch Windows MSI installer: {}", e))?;
+    }
+
+    // Close ShulkerSync cleanly so MSI can replace files without locks
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        app_clone.exit(0);
+    });
+
+    Ok(())
+}
+
 // ==================== Main ====================
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -3929,13 +6310,13 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let state = app.state::<AppState>().inner().clone();
+            server_extras::load_persisted_github_token(&state);
             if let Err(error) = load_servers(&state) {
                 eprintln!("Failed to load servers: {}", error);
             }
             let servers = state.servers.lock().unwrap().clone();
             let _ = app.handle().emit("servers-updated", &servers);
 
-            let app_handle = app.handle().clone();
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "main window not found")
             })?;
@@ -3989,12 +6370,67 @@ pub fn run() {
             update_modpack_folder_cmd,
             list_modpack_folders_cmd,
             restore_modpack_folders_cmd,
+            set_auth_mode_cmd,
+            set_server_acl_cmd,
             github_connect_cmd,
             github_get_user_cmd,
             github_disconnect_cmd,
             github_list_repositories_cmd,
             github_sync_app_data_cmd,
+            github_validate_and_init_storage_repo_cmd,
+            github_load_profile_cmd,
+            github_save_profile_cmd,
+            github_lookup_user_cmd,
+            github_load_friends_cmd,
+            github_save_friends_cmd,
+            github_send_friend_request_cmd,
+            github_list_incoming_friend_requests_cmd,
+            github_accept_friend_request_cmd,
+            github_decline_friend_request_cmd,
+            github_update_server_friend_acl_cmd,
+            github_discover_shared_servers_cmd,
+            materialize_shared_server_cmd,
+            apply_modpack_to_server_cmd,
+            get_system_memory_cmd,
+            discord_rpc_status_cmd,
+            discord_rpc_set_enabled_cmd,
+            discord_rpc_set_client_id_cmd,
+            discord_rpc_set_presence_cmd,
+            discord_rpc_reconnect_cmd,
             open_external_url_cmd,
+            open_folder_cmd,
+            list_server_files_cmd,
+            accept_server_eula_cmd,
+            check_server_eula_cmd,
+            duplicate_server_cmd,
+            read_server_properties_cmd,
+            save_server_properties_cmd,
+            get_server_players_cmd,
+            inspect_player_cmd,
+            player_action_cmd,
+            list_modpack_mods_disk_cmd,
+            toggle_modpack_mod_cmd,
+            remove_modpack_mod_cmd,
+            get_modrinth_project_details_cmd,
+            update_modpack_metadata_cmd,
+            duplicate_modpack_cmd,
+            delete_modpack_cmd,
+            github_get_oauth_client_id_cmd,
+            github_set_oauth_client_id_cmd,
+            github_start_device_flow_cmd,
+            github_poll_device_flow_cmd,
+            github_create_private_repo_cmd,
+            save_modpack_manifest_file_cmd,
+            github_share_modpack_cmd,
+            github_list_incoming_shared_modpacks_cmd,
+            github_respond_shared_modpack_cmd,
+            fetch_modrinth_project_icons_cmd,
+            test_duckdns_cmd,
+            start_server_tunnel_cmd,
+            stop_server_tunnel_cmd,
+            get_server_tunnel_statuses_cmd,
+            check_app_update_cmd,
+            install_app_update_cmd,
             create_server,
             update_server,
             delete_server,
@@ -4017,8 +6453,29 @@ pub fn run() {
             select_directory,
             suggest_server_directory_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                state.discord_rpc.shutdown();
+                let dirs: Vec<String> = state
+                    .servers
+                    .lock()
+                    .map(|s| s.values().map(|c| c.server_dir.clone()).collect())
+                    .unwrap_or_default();
+                tauri::async_runtime::block_on(async {
+                    state.tunnel_manager.stop_all().await;
+                    let mut processes = state.processes.lock().await;
+                    for (_id, mut child) in processes.drain() {
+                        let _ = child.start_kill();
+                    }
+                });
+                for dir in dirs {
+                    server_extras::remove_server_pid_file(Path::new(&dir));
+                }
+            }
+        });
 }
 
 fn main() {
@@ -4210,5 +6667,30 @@ mod tests {
         .unwrap();
 
         assert_eq!(manifest.versions[0].release_time, "2024-09-03T08:00:00+00:00");
+    }
+
+    #[test]
+    fn modrinth_version_decodes_snake_case_api_and_serializes_camel_case() {
+        let version: ModrinthProjectVersion = serde_json::from_value(serde_json::json!({
+            "id": "ver123",
+            "version_number": "0.105.0+1.21.1",
+            "version_type": "release",
+            "game_versions": ["1.21.1"],
+            "loaders": ["fabric"],
+            "files": [{
+                "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/ver123/fabric-api.jar",
+                "filename": "fabric-api.jar",
+                "size": 123456,
+                "primary": true
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(version.version_number, "0.105.0+1.21.1");
+        assert_eq!(version.files[0].file_name, "fabric-api.jar");
+
+        let serialized = serde_json::to_value(&version).unwrap();
+        assert_eq!(serialized["versionNumber"], "0.105.0+1.21.1");
+        assert_eq!(serialized["files"][0]["fileName"], "fabric-api.jar");
     }
 }

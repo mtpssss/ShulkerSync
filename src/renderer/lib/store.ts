@@ -16,7 +16,12 @@ import type {
   JavaInstallation,
   GithubUser,
   GithubRepository,
+  AuthMode,
+  UserSocialProfile,
+  FriendRecord,
+  SharedServerRecord,
 } from './types';
+import type { IncomingFriendRequest } from './minecraftApi';
 import { generateId } from './utils';
 
 // ========================================
@@ -59,7 +64,7 @@ const MAX_LOGS_DEFAULT = 1000;
 
 export const useServersStore = create<ServersState>()(
   persist(
-    (set, get) => ({
+    (set) => ({
       servers: {},
       statuses: {},
       logs: {},
@@ -87,9 +92,9 @@ export const useServersStore = create<ServersState>()(
 
       deleteServer: (id) =>
         set(state => {
-          const { [id]: deleted, ...rest } = state.servers;
-          const { [id]: deletedStatus, ...restStatus } = state.statuses;
-          const { [id]: deletedLogs, ...restLogs } = state.logs;
+          const { [id]: _, ...rest } = state.servers;
+          const { [id]: __, ...restStatus } = state.statuses;
+          const { [id]: ___, ...restLogs } = state.logs;
           const expanded = new Set(state.expandedServers);
           expanded.delete(id);
           return {
@@ -203,7 +208,7 @@ interface UIState {
 
 export const DEFAULT_THEME: Theme = {
   mode: 'system',
-  accentColor: '#22c55e',
+  accentColor: 'monochrome',
   compactMode: false,
   animations: true,
   reduceMotion: false,
@@ -286,7 +291,8 @@ export const useUIStore = create<UIState>()(
         set(state => ({ toasts: state.toasts.filter(t => t.id !== id) })),
     }),
     {
-      name: 'minecraft-launcher-ui',
+      name: 'shulkersync-ui-v2',
+      version: 2,
       storage: createJSONStorage(() => localStorage),
       merge: (persistedState, currentState) => {
         const persisted = (persistedState ?? {}) as Partial<UIState>;
@@ -300,9 +306,11 @@ export const useUIStore = create<UIState>()(
             mode: savedTheme.mode === 'light' || savedTheme.mode === 'dark' || savedTheme.mode === 'system'
               ? savedTheme.mode
               : DEFAULT_THEME.mode,
-            accentColor: typeof savedTheme.accentColor === 'string' && /^#[\da-f]{6}$/i.test(savedTheme.accentColor)
-              ? savedTheme.accentColor
-              : DEFAULT_THEME.accentColor,
+            accentColor:
+              savedTheme.accentColor === 'monochrome' ||
+              (typeof savedTheme.accentColor === 'string' && /^#[\da-f]{6}$/i.test(savedTheme.accentColor))
+                ? savedTheme.accentColor
+                : DEFAULT_THEME.accentColor,
             compactMode: typeof savedTheme.compactMode === 'boolean' ? savedTheme.compactMode : DEFAULT_THEME.compactMode,
             animations: typeof savedTheme.animations === 'boolean' ? savedTheme.animations : DEFAULT_THEME.animations,
             reduceMotion: typeof savedTheme.reduceMotion === 'boolean' ? savedTheme.reduceMotion : DEFAULT_THEME.reduceMotion,
@@ -585,32 +593,78 @@ export const useJavaStore = create<JavaState>()(
 );
 
 interface GithubAccountState {
+  authMode: AuthMode;
   user: GithubUser | null;
   repository: GithubRepository | null;
+  profile: UserSocialProfile | null;
+  friends: FriendRecord[];
+  incomingFriendRequests: IncomingFriendRequest[];
+  sharedServers: SharedServerRecord[];
+  discordRpcEnabled: boolean;
+  discordClientId: string;
   lastSyncedAt: string | null;
   lastSyncAction: string | null;
+  setAuthMode: (mode: AuthMode) => void;
   setUser: (user: GithubUser | null) => void;
   setRepository: (repository: GithubRepository | null) => void;
+  setProfile: (profile: UserSocialProfile | null) => void;
+  setFriends: (friends: FriendRecord[]) => void;
+  setIncomingFriendRequests: (requests: IncomingFriendRequest[]) => void;
+  setSharedServers: (servers: SharedServerRecord[]) => void;
+  setDiscordRpcEnabled: (enabled: boolean) => void;
+  setDiscordClientId: (clientId: string) => void;
   setLastSync: (at: string, action: string) => void;
+  resetSession: () => void;
 }
 
 export const useGithubAccountStore = create<GithubAccountState>()(
   persist(
     set => ({
+      authMode: null,
       user: null,
       repository: null,
+      profile: null,
+      friends: [],
+      incomingFriendRequests: [],
+      sharedServers: [],
+      discordRpcEnabled: true,
+      discordClientId: '',
       lastSyncedAt: null,
       lastSyncAction: null,
+      setAuthMode: authMode => set({ authMode }),
       setUser: user => set({ user }),
       setRepository: repository => set({ repository }),
+      setProfile: profile => set({ profile }),
+      setFriends: friends => set({ friends }),
+      setIncomingFriendRequests: incomingFriendRequests => set({ incomingFriendRequests }),
+      setSharedServers: sharedServers => set({ sharedServers }),
+      setDiscordRpcEnabled: discordRpcEnabled => set({ discordRpcEnabled }),
+      setDiscordClientId: discordClientId => set({ discordClientId }),
       setLastSync: (lastSyncedAt, lastSyncAction) => set({ lastSyncedAt, lastSyncAction }),
+      resetSession: () => set({
+        authMode: null,
+        user: null,
+        repository: null,
+        profile: null,
+        friends: [],
+        incomingFriendRequests: [],
+        sharedServers: [],
+        lastSyncedAt: null,
+        lastSyncAction: null,
+      }),
     }),
     {
       name: 'shulkersync-github-account',
       storage: createJSONStorage(() => localStorage),
       partialize: state => ({
+        authMode: state.authMode,
         user: state.user,
         repository: state.repository,
+        profile: state.profile,
+        friends: state.friends,
+        sharedServers: state.sharedServers,
+        discordRpcEnabled: state.discordRpcEnabled,
+        discordClientId: state.discordClientId,
         lastSyncedAt: state.lastSyncedAt,
         lastSyncAction: state.lastSyncAction,
       }),
@@ -651,6 +705,7 @@ const DEFAULT_APP_PREFERENCES: AppPreferences = {
 interface AppPreferencesState {
   preferences: AppPreferences;
   setPreference: <K extends keyof AppPreferences>(key: K, value: AppPreferences[K]) => void;
+  setPreferences: (partial: Partial<AppPreferences>) => void;
 }
 
 export const useAppPreferencesStore = create<AppPreferencesState>()(
@@ -659,6 +714,9 @@ export const useAppPreferencesStore = create<AppPreferencesState>()(
       preferences: DEFAULT_APP_PREFERENCES,
       setPreference: (key, value) => set(state => ({
         preferences: { ...state.preferences, [key]: value },
+      })),
+      setPreferences: (partial) => set(state => ({
+        preferences: { ...state.preferences, ...partial },
       })),
     }),
     {

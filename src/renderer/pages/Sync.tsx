@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   GitBranch,
   GitPullRequest,
@@ -8,119 +8,253 @@ import {
   RefreshCw,
   ExternalLink,
   Copy,
-  AlertCircle,
   CheckCircle,
-  XCircle,
   Loader2,
   History,
   Settings,
-  Plus,
-  Trash2,
-  Eye,
-  EyeOff,
   Terminal,
+  Github,
+  Shield,
+  FolderGit2,
 } from 'lucide-react';
-import { cn } from '../lib/utils';
-import { Card, StatCard } from '../components/ui/Card';
-import { Button, IconButton, SplitButton } from '../components/ui/Button';
-import { Input, Select, Textarea } from '../components/ui/Input';
+import { cn, formatDateTime } from '../lib/utils';
+import { Card } from '../components/ui/Card';
+import { InteractiveGlassCard } from '../components/ui/InteractiveGlassCard';
+import { Button } from '../components/ui/Button';
+import { Input, Select, Switch, Textarea } from '../components/ui/Input';
 import { Badge, StatusBadge, DotIndicator } from '../components/ui/Badge';
-import { Modal, ConfirmDialog } from '../components/ui/Portal';
-import { useServersStore, useUIStore } from '../lib/store';
+import { Modal } from '../components/ui/Portal';
+import { AsciiEmptyState } from '../components/ui/MinecraftArt';
+import {
+  GlobalServerSwitcherBar,
+  useResolvedServer,
+} from '../components/minecraft/ActiveServerContext';
+import { useGithubAccountStore, useServersStore } from '../lib/store';
 import { useToast } from '../components/ui/Toast';
-import { formatDateTime, generateId } from '../lib/utils';
-import type { GitFileStatus, SyncStatus } from '../lib/types';
-
-// ========================================
-// Sync Page
-// ========================================
+import {
+  getServerGitStatus,
+  listGithubRepositories,
+  manualSyncServer,
+  updateServer as updateServerCommand,
+} from '../lib/minecraftApi';
+import type { GitFileStatus, GithubRepository, ServerConfig, ServerStatus } from '../lib/types';
 
 export function SyncPage() {
-  const { serverId } = useParams<{ serverId: string }>();
   const navigate = useNavigate();
-  const { servers, statuses, syncStatus: globalSyncStatus } = useServersStore();
+  const { server, status, allServers, isRouteBound, selectServer } = useResolvedServer();
+  const isGuest = useGithubAccountStore(state => state.authMode === 'guest');
 
-  const server = serverId ? servers[serverId] : null;
-  const status = serverId ? statuses[serverId] : null;
-
-  if (!server) {
+  if (isGuest) {
     return (
-      <div className="flex items-center justify-center h-full">
-        <Card variant="glass" padding="xl" className="text-center max-w-md">
-          <GitBranch className="w-16 h-16 text-text-muted/50 mx-auto mb-4" />
-          <h2 className="text-xl font-semibold text-text-primary mb-2">No Server Selected</h2>
-          <p className="text-text-muted mb-6">Select a server to manage Git synchronization.</p>
-          <Button variant="primary" leftIcon={<GitBranch className="w-4 h-4" />} asChild>
-            <navigate to="/servers">Browse Servers</navigate>
-          </Button>
-        </Card>
+      <div className="mx-auto max-w-3xl py-8 animate-in">
+        <AsciiEmptyState
+          preset="ender-chest"
+          tag="GUEST MODE · SYNC DISABLED"
+          title="Git Synchronization is disabled in Guest Mode"
+          description="Sign in with GitHub and bind a private repository to synchronize server worlds, configs, and settings across devices."
+          action={
+            <Button
+              variant="primary"
+              leftIcon={<Github className="h-4 w-4" />}
+              onClick={() => navigate('/settings?tab=account')}
+            >
+              Sign in with GitHub
+            </Button>
+          }
+        />
       </div>
     );
   }
 
-  if (!server.git.enabled || !server.git.repoUrl) {
+  if (!server) {
     return (
-      <SyncSetupView server={server} />
+      <div className="mx-auto max-w-3xl py-8 animate-in">
+        <AsciiEmptyState
+          preset="shulker"
+          tag="NO SERVERS YET"
+          title="Create a server to manage Git sync"
+          description="Once you have a server configured, you can pull, push, and inspect repository changes here."
+          action={
+            <Button variant="primary" leftIcon={<GitBranch className="h-4 w-4" />} onClick={() => navigate('/servers')}>
+              Go to Servers
+            </Button>
+          }
+        />
+      </div>
     );
   }
 
-  return <SyncView server={server} status={status} />;
+  return (
+    <div className="flex flex-col h-full min-h-0">
+      {!isRouteBound && (
+        <GlobalServerSwitcherBar
+          activeServer={server}
+          status={status}
+          allServers={allServers}
+          onSelect={selectServer}
+          sectionLabel="Git Sync"
+        />
+      )}
+      {!server.git.enabled || !server.git.repoUrl ? (
+        <SyncSetupView server={server} />
+      ) : (
+        <SyncView server={server} status={status} />
+      )}
+    </div>
+  );
 }
 
-// ========================================
-// Sync Setup View
-// ========================================
-
-interface SyncSetupViewProps {
-  server: { id: string; name: string; git: any };
-}
-
-function SyncSetupView({ server }: SyncSetupViewProps) {
-  const { addToast } = useToast();
+function SyncSetupView({ server }: { server: ServerConfig }) {
   const { updateServer } = useServersStore();
+  const { repository } = useGithubAccountStore();
+  const { addToast } = useToast();
+  const navigate = useNavigate();
+
+  const defaultVaultUrl = repository?.htmlUrl
+    ? `${repository.htmlUrl.replace(/\/$/, '')}.git`
+    : '';
+  const [repositories, setRepositories] = useState<GithubRepository[]>([]);
+  const [repoUrl, setRepoUrl] = useState(server.git.repoUrl || defaultVaultUrl);
+  const [branch, setBranch] = useState(server.git.branch || repository?.defaultBranch || 'main');
+  const [enabling, setEnabling] = useState(false);
+
+  useEffect(() => {
+    listGithubRepositories()
+      .then(list => {
+        const priv = list.filter(r => r.private);
+        setRepositories(priv);
+        if (!repoUrl && priv.length > 0) {
+          setRepoUrl(`${priv[0].htmlUrl.replace(/\/$/, '')}.git`);
+          if (priv[0].defaultBranch) setBranch(priv[0].defaultBranch);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleEnableGitSync = async () => {
+    const cleanUrl = repoUrl.trim() || defaultVaultUrl;
+    if (!cleanUrl) {
+      addToast({
+        type: 'warning',
+        title: 'Repository required',
+        message: 'Select a private GitHub repository or enter a Git repository URL.',
+      });
+      return;
+    }
+
+    setEnabling(true);
+    try {
+      const updatedServer: ServerConfig = {
+        ...server,
+        git: {
+          ...server.git,
+          enabled: true,
+          repoUrl: cleanUrl,
+          branch: branch.trim() || 'main',
+          autoSync: true,
+        },
+      };
+      await updateServerCommand(updatedServer);
+      updateServer(server.id, { git: updatedServer.git });
+      addToast({
+        type: 'success',
+        title: 'Git Sync enabled',
+        message: `Linked ${server.name} to ${cleanUrl} (${updatedServer.git.branch}).`,
+      });
+    } catch (cause) {
+      addToast({
+        type: 'error',
+        title: 'Could not enable Git Sync',
+        message: String(cause),
+      });
+    } finally {
+      setEnabling(false);
+    }
+  };
 
   return (
-    <div className="h-full flex items-center justify-center p-6">
-      <Card variant="glass" padding="xl" className="max-w-2xl w-full">
-        <div className="text-center mb-8">
-          <div className="w-20 h-20 rounded-2xl bg-purple-500/10 flex items-center justify-center mx-auto mb-4">
-            <GitBranch className="w-10 h-10 text-purple-400" />
+    <div className="mx-auto flex h-full max-w-2xl items-center justify-center p-4 animate-in">
+      <Card variant="glass" padding="lg" className="w-full space-y-5">
+        <div className="text-center">
+          <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-xl border border-border-primary bg-bg-tertiary">
+            <GitBranch className="h-7 w-7 text-accent-primary" />
           </div>
-          <h2 className="text-2xl font-bold text-text-primary mb-2">Git Sync Not Configured</h2>
-          <p className="text-text-muted">
-            Enable Git synchronization to automatically backup and share your server files across multiple hosts.
+          <h2 className="text-xl font-bold text-text-primary">Enable Git Sync</h2>
+          <p className="mt-1 text-sm text-text-muted">
+            Link a private GitHub repository to <strong className="text-text-primary">{server.name}</strong> to synchronize worlds, configs, and ACLs.
           </p>
         </div>
 
-        <div className="space-y-4">
-          <div className="p-4 bg-bg-tertiary/50 rounded-xl border border-border-primary">
-            <h3 className="font-semibold text-text-primary mb-3">What Git Sync Does</h3>
-            <ul className="space-y-2 text-sm text-text-secondary">
-              <li className="flex items-start gap-2"><DotIndicator color="#22c55e" size="sm" /> Auto-pull latest changes on server start</li>
-              <li className="flex items-start gap-2"><DotIndicator color="#22c55e" size="sm" /> Auto-push changes on server stop</li>
-              <li className="flex items-start gap-2"><DotIndicator color="#22c55e" size="sm" /> Detect file changes in real-time</li>
-              <li className="flex items-start gap-2"><DotIndicator color="#22c55e" size="sm" /> Multiple people can host the same server</li>
-              <li className="flex items-start gap-2"><DotIndicator color="#22c55e" size="sm" /> No paid hosting required</li>
-            </ul>
-          </div>
+        <div className="space-y-3.5">
+          {repositories.length > 0 && (
+            <Select
+              label="Select Private GitHub Repository"
+              value={repoUrl}
+              onChange={e => {
+                const selected = repositories.find(
+                  r => `${r.htmlUrl.replace(/\/$/, '')}.git` === e.target.value,
+                );
+                setRepoUrl(e.target.value);
+                if (selected?.defaultBranch) setBranch(selected.defaultBranch);
+              }}
+              options={[
+                { value: '', label: 'Choose a private repository…' },
+                ...repositories.map(r => ({
+                  value: `${r.htmlUrl.replace(/\/$/, '')}.git`,
+                  label: `${r.fullName} (Private · ${r.defaultBranch})`,
+                })),
+              ]}
+            />
+          )}
 
-          <div className="p-4 bg-bg-tertiary/50 rounded-xl border border-border-primary">
-            <h3 className="font-semibold text-text-primary mb-3">Requirements</h3>
-            <ul className="space-y-2 text-sm text-text-secondary">
-              <li className="flex items-start gap-2"><span className="text-text-muted">1.</span> A GitHub/GitLab/Bitbucket repository (private recommended)</li>
-              <li className="flex items-start gap-2"><span className="text-text-muted">2.</span> Personal Access Token with <code className="bg-bg-primary px-1 rounded">repo</code> scope</li>
-              <li className="flex items-start gap-2"><span className="text-text-muted">3.</span> Git installed on the system</li>
-            </ul>
+          <div className="grid gap-3 sm:grid-cols-[1fr_140px]">
+            <Input
+              label="Git Repository URL"
+              placeholder="https://github.com/user/server-vault.git"
+              value={repoUrl}
+              onChange={e => setRepoUrl(e.target.value)}
+              leftIcon={<FolderGit2 className="h-4 w-4" />}
+              className="font-mono text-xs"
+            />
+            <Input
+              label="Branch"
+              placeholder="main"
+              value={branch}
+              onChange={e => setBranch(e.target.value)}
+              className="font-mono text-xs"
+            />
           </div>
+        </div>
 
+        <div className="rounded-xl border border-border-primary bg-bg-tertiary/45 p-4 space-y-2 text-xs font-mono text-text-secondary">
+          <div className="flex items-center gap-2">
+            <DotIndicator color="currentColor" size="xs" /> Auto-pull latest world before start
+          </div>
+          <div className="flex items-center gap-2">
+            <DotIndicator color="currentColor" size="xs" /> Auto-push changes after stop
+          </div>
+          <div className="flex items-center gap-2">
+            <DotIndicator color="currentColor" size="xs" /> Share access safely via Friends &amp; ACL
+          </div>
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="secondary" onClick={() => navigate('/servers')}>
+            Back to Servers
+          </Button>
           <Button
             variant="primary"
-            fullWidth
-            size="lg"
-            leftIcon={<Settings className="w-4 h-4" />}
-            onClick={() => updateServer(server.id, { git: { ...server.git, enabled: true } })}
+            disabled={enabling || !repoUrl.trim()}
+            leftIcon={
+              enabling ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Settings className="h-4 w-4" />
+              )
+            }
+            onClick={() => void handleEnableGitSync()}
           >
-            Configure Git Sync
+            {enabling ? 'Enabling Git Sync…' : 'Enable Git Sync'}
           </Button>
         </div>
       </Card>
@@ -128,16 +262,7 @@ function SyncSetupView({ server }: SyncSetupViewProps) {
   );
 }
 
-// ========================================
-// Sync View
-// ========================================
-
-interface SyncViewProps {
-  server: { id: string; name: string; git: any };
-  status: { state: string; sync_status: SyncStatus; last_sync?: string; pid?: number } | null;
-}
-
-function SyncView({ server, status }: SyncViewProps) {
+function SyncView({ server, status }: { server: ServerConfig; status: ServerStatus | null }) {
   const { addToast } = useToast();
   const [syncing, setSyncing] = useState(false);
   const [gitStatus, setGitStatus] = useState<GitFileStatus[]>([]);
@@ -146,32 +271,28 @@ function SyncView({ server, status }: SyncViewProps) {
   const [lastAction, setLastAction] = useState<{ type: string; time: Date; success: boolean } | null>(null);
   const [autoRefresh, setAutoRefresh] = useState(false);
 
-  const syncStatus = status?.sync_status || 'idle';
-  const isRunning = status?.state === 'running';
-
-  const handlePull = async () => {
-    await performSync('pull');
-  };
-
-  const handlePush = async () => {
-    await performSync('push');
-  };
+  const syncStatus = status?.syncStatus || 'idle';
+  const canSyncWorld = server.aclPermissions ? server.aclPermissions.canSyncWorld : true;
 
   const performSync = async (direction: 'pull' | 'push') => {
+    if (!canSyncWorld) {
+      addToast({ type: 'error', title: 'ACL Permission Denied', message: 'You do not have World Sync permission on this server.' });
+      return;
+    }
     setSyncing(true);
     setLastAction({ type: direction, time: new Date(), success: false });
-
     try {
-      // This would call the Tauri command
-      window.dispatchEvent(new CustomEvent('manual-sync', {
-        detail: { serverId: server.id, direction }
-      }));
-
-      // Simulate for demo
-      await new Promise(r => setTimeout(r, 2000));
-
+      const resultMessage = await manualSyncServer(server.id, direction);
       setLastAction({ type: direction, time: new Date(), success: true });
-      addToast({ type: 'success', title: `${direction === 'pull' ? 'Pull' : 'Push'} completed` });
+      addToast({
+        type: 'success',
+        title: `${direction === 'pull' ? 'Pull' : 'Push'} completed`,
+        message: resultMessage || undefined,
+      });
+      if (gitStatusOpen) {
+        const files = await getServerGitStatus(server.id).catch(() => null);
+        if (files) setGitStatus(files);
+      }
     } catch (error) {
       setLastAction({ type: direction, time: new Date(), success: false });
       addToast({ type: 'error', title: `${direction === 'pull' ? 'Pull' : 'Push'} failed`, message: String(error) });
@@ -184,109 +305,117 @@ function SyncView({ server, status }: SyncViewProps) {
     setGitStatusOpen(true);
     setGitStatusLoading(true);
     try {
-      // Call Tauri command
-      // const status = await invoke('get_git_status', { serverId: server.id });
-      // setGitStatus(status);
-      setGitStatus([
-        { path: 'world/', status: 'modified', staged: false },
-        { path: 'server.properties', status: 'modified', staged: false },
-        { path: 'plugins/MyPlugin.jar', status: 'added', staged: true },
-      ]);
+      const files = await getServerGitStatus(server.id);
+      setGitStatus(files);
     } catch (error) {
-      addToast({ type: 'error', title: 'Failed to get git status' });
+      addToast({ type: 'error', title: 'Failed to get git status', message: String(error) });
+      setGitStatus([]);
     } finally {
       setGitStatusLoading(false);
     }
   };
 
   const handleCopyRepoUrl = () => {
-    navigator.clipboard.writeText(server.git.repoUrl);
+    if (!server.git.repoUrl) return;
+    void navigator.clipboard.writeText(server.git.repoUrl);
     addToast({ type: 'success', title: 'Repository URL copied' });
   };
 
-  // Auto-refresh
   useEffect(() => {
     if (!autoRefresh) return;
     const interval = setInterval(() => {
-      // Refresh status
+      void getServerGitStatus(server.id).then(setGitStatus).catch(() => {});
     }, 10000);
     return () => clearInterval(interval);
-  }, [autoRefresh]);
+  }, [autoRefresh, server.id]);
 
   return (
-    <div className="h-full space-y-6">
+    <div className="mx-auto max-w-5xl space-y-5 animate-in">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center">
-            <GitBranch className="w-6 h-6 text-purple-400" />
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-center gap-3.5">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-border-primary bg-bg-tertiary">
+            <GitBranch className="h-5 w-5 text-accent-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-bold text-text-primary">Git Synchronization</h1>
-            <p className="text-text-muted">{server.name}</p>
+            <h1 className="text-xl font-bold text-text-primary">Git Synchronization</h1>
+            <p className="font-mono text-xs text-text-muted">{server.name}</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
+          {!canSyncWorld && (
+            <Badge variant="warning" size="sm">
+              <Shield className="h-3 w-3" /> ACL READ-ONLY
+            </Badge>
+          )}
           <Button variant="ghost" size="icon" onClick={handleCopyRepoUrl} aria-label="Copy repo URL">
-            <Copy className="w-4 h-4" />
+            <Copy className="h-4 w-4" />
           </Button>
-          <Button variant="ghost" size="icon" onClick={() => setAutoRefresh(!autoRefresh)} aria-label={autoRefresh ? 'Disable auto-refresh' : 'Enable auto-refresh'}>
-            <RefreshCw className={cn('w-4 h-4', autoRefresh && 'animate-spin')} />
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() => setAutoRefresh(!autoRefresh)}
+            aria-label={autoRefresh ? 'Disable auto-refresh' : 'Enable auto-refresh'}
+          >
+            <RefreshCw className={cn('h-4 w-4', autoRefresh && 'animate-spin')} />
           </Button>
         </div>
       </div>
 
       {/* Status Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <Card>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <InteractiveGlassCard padding="lg" tiltDegree={5}>
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-sm text-text-muted">Sync Status</p>
-              <StatusBadge syncStatus={syncStatus} className="mt-1" />
+              <p className="font-mono text-xs uppercase tracking-wider text-text-muted">Sync Status</p>
+              <StatusBadge syncStatus={syncStatus} className="mt-2" />
             </div>
-            <div className={cn('w-12 h-12 rounded-xl flex items-center justify-center', syncStatus === 'syncing' ? 'bg-blue-500/10' : syncStatus === 'success' ? 'bg-green-500/10' : syncStatus === 'error' ? 'bg-red-500/10' : 'bg-gray-500/10')}>
-              <DotIndicator color={syncStatus === 'syncing' ? '#3b82f6' : syncStatus === 'success' ? '#22c55e' : syncStatus === 'error' ? '#ef4444' : '#71717a'} size="lg" pulse={syncStatus === 'syncing'} />
-            </div>
+            <DotIndicator
+              color={
+                syncStatus === 'syncing'
+                  ? '#7c9cbf'
+                  : syncStatus === 'success'
+                    ? '#52b788'
+                    : syncStatus === 'error'
+                      ? '#d96b70'
+                      : '#71717a'
+              }
+              size="lg"
+            />
           </div>
-        </Card>
+        </InteractiveGlassCard>
 
-        <Card>
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-text-muted">Repository</p>
-              <p className="font-mono text-sm text-text-primary truncate max-w-xs">
-                {server.git.repoUrl.replace(/^https?:\/\//, '').replace(/\.git$/, '')}
-              </p>
-            </div>
-            <ExternalLink className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center text-purple-400" />
-          </div>
-        </Card>
+        <InteractiveGlassCard padding="lg" tiltDegree={5}>
+          <p className="font-mono text-xs uppercase tracking-wider text-text-muted">Repository</p>
+          <p className="mt-2 truncate font-mono text-sm text-text-primary">
+            {(server.git.repoUrl ?? '').replace(/^https?:\/\//, '').replace(/\.git$/, '')}
+          </p>
+        </InteractiveGlassCard>
 
-        <Card>
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-text-muted">Branch</p>
-              <Badge variant="primary" className="font-mono">{server.git.branch}</Badge>
-            </div>
-            <GitBranch className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center text-purple-400" />
+        <InteractiveGlassCard padding="lg" tiltDegree={5}>
+          <p className="font-mono text-xs uppercase tracking-wider text-text-muted">Branch</p>
+          <div className="mt-2">
+            <Badge variant="primary">
+              {server.git.branch}
+            </Badge>
           </div>
-        </Card>
+        </InteractiveGlassCard>
       </div>
 
-      {/* Last Sync */}
-      {status?.last_sync && (
-        <Card>
+      {status?.lastSync && (
+        <Card padding="md">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <History className="w-5 h-5 text-text-muted" />
+              <History className="h-4 w-4 text-text-muted" />
               <div>
-                <p className="text-sm text-text-muted">Last Sync</p>
-                <p className="font-mono text-text-primary">{formatDateTime(status.last_sync)}</p>
+                <p className="font-mono text-xs text-text-muted">LAST SYNC</p>
+                <p className="font-mono text-sm text-text-primary">{formatDateTime(status.lastSync)}</p>
               </div>
             </div>
             {lastAction && (
               <Badge variant={lastAction.success ? 'success' : 'error'}>
-                {lastAction.type === 'pull' ? 'Pulled' : 'Pushed'} {lastAction.success ? 'successfully' : 'failed'}
+                {lastAction.type === 'pull' ? 'Pulled' : 'Pushed'}{' '}
+                {lastAction.success ? 'successfully' : 'failed'}
               </Badge>
             )}
           </div>
@@ -294,170 +423,110 @@ function SyncView({ server, status }: SyncViewProps) {
       )}
 
       {/* Actions */}
-      <Card>
-        <div className="p-5 border-b border-border-primary">
-          <h2 className="text-lg font-semibold text-text-primary flex items-center gap-2">
-            <Terminal className="w-5 h-5 text-green-400" />
+      <Card padding="none">
+        <div className="border-b border-border-primary px-5 py-3.5">
+          <h2 className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-text-secondary">
+            <Terminal className="h-4 w-4 text-accent-primary" />
             Sync Actions
           </h2>
         </div>
-        <div className="p-5 space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="space-y-4 p-5">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <Button
               variant="primary"
               fullWidth
-              leftIcon={<ArrowDown className="w-4 h-4" />}
-              onClick={handlePull}
-              disabled={syncing || status?.sync_status === 'syncing' || !isRunning}
+              leftIcon={<ArrowDown className="h-4 w-4" />}
+              onClick={() => void performSync('pull')}
+              disabled={syncing || syncStatus === 'syncing' || !canSyncWorld}
             >
               Pull Changes
-              {syncing && <Loader2 className="w-4 h-4 animate-spin" />}
+              {syncing && <Loader2 className="h-4 w-4 animate-spin" />}
             </Button>
             <Button
               variant="primary"
               fullWidth
-              leftIcon={<ArrowUp className="w-4 h-4" />}
-              onClick={handlePush}
-              disabled={syncing || status?.sync_status === 'syncing' || !isRunning}
+              leftIcon={<ArrowUp className="h-4 w-4" />}
+              onClick={() => void performSync('push')}
+              disabled={syncing || syncStatus === 'syncing' || !canSyncWorld}
             >
               Push Changes
-              {syncing && <Loader2 className="w-4 h-4 animate-spin" />}
+              {syncing && <Loader2 className="h-4 w-4 animate-spin" />}
             </Button>
           </div>
 
-          <div className="flex items-center gap-4 pt-4 border-t border-border-primary">
-            <Button variant="outline" fullWidth leftIcon={<GitPullRequest className="w-4 h-4" />} onClick={handleViewStatus} disabled={gitStatusLoading}>
-              View Git Status
-              {gitStatusLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border-primary pt-4">
+            <Button
+              variant="secondary"
+              leftIcon={<GitPullRequest className="h-4 w-4" />}
+              onClick={() => void handleViewStatus()}
+              disabled={gitStatusLoading}
+            >
+              Inspect Working Tree
+              {gitStatusLoading && <Loader2 className="h-4 w-4 animate-spin" />}
             </Button>
             <Switch
               checked={autoRefresh}
-              onChange={setAutoRefresh}
+              onChange={e => setAutoRefresh(e.target.checked)}
               label="Auto-refresh status"
             />
           </div>
-
-          {server.git.autoSync && (
-            <div className="p-4 bg-blue-500/10 border border-blue-500/20 rounded-xl">
-              <div className="flex items-center gap-2 text-sm">
-                <GitBranch className="w-4 h-4 text-blue-400" />
-                <span className="text-blue-300">Auto-sync is enabled</span>
-                <Badge variant="info" size="sm">Changes sync automatically on file changes</Badge>
-              </div>
-            </div>
-          )}
         </div>
       </Card>
 
       {/* Configuration */}
-      <Card>
-        <div className="p-5 border-b border-border-primary">
-          <h2 className="text-lg font-semibold text-text-primary flex items-center gap-2">
-            <Settings className="w-5 h-5 text-purple-400" />
-            Configuration
+      <Card padding="none">
+        <div className="border-b border-border-primary px-5 py-3.5">
+          <h2 className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-text-secondary">
+            <Settings className="h-4 w-4 text-text-muted" />
+            Repository Configuration
           </h2>
         </div>
-        <div className="p-5 space-y-4">
+        <div className="space-y-4 p-5">
           <div className="grid gap-4 md:grid-cols-2">
-            <div>
-              <label className="label">Repository URL</label>
-              <div className="flex gap-2">
-                <Input
-                  value={server.git.repoUrl}
-                  readOnly
-                  leftIcon={<ExternalLink className="w-4 h-4" />}
-                />
-                <Button variant="ghost" size="icon" onClick={handleCopyRepoUrl}>
-                  <Copy className="w-4 h-4" />
-                </Button>
-              </div>
-            </div>
-            <div>
-              <label className="label">Branch</label>
-              <Input value={server.git.branch} readOnly />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-4">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={server.git.syncOnStart}
-                disabled
-                className="w-4 h-4 accent-green-500"
-              />
-              <span className="text-sm text-text-secondary">Sync on server start</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={server.git.syncOnStop}
-                disabled
-                className="w-4 h-4 accent-green-500"
-              />
-              <span className="text-sm text-text-secondary">Sync on server stop</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={server.git.syncOnChange}
-                disabled
-                className="w-4 h-4 accent-green-500"
-              />
-              <span className="text-sm text-text-secondary">Sync on file changes</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={server.git.autoSync}
-                disabled
-                className="w-4 h-4 accent-green-500"
-              />
-              <span className="text-sm text-text-secondary">Auto-sync</span>
-            </label>
-          </div>
-
-          <div className="pt-4 border-t border-border-primary">
-            <label className="label">Ignored Paths</label>
-            <Textarea
-              value={server.git.ignoredPaths?.join('\n') || ''}
+            <Input
+              label="Repository URL"
+              value={server.git.repoUrl ?? ''}
               readOnly
-              rows={6}
-              className="font-mono text-xs"
+              leftIcon={<ExternalLink className="h-4 w-4" />}
             />
+            <Input label="Branch" value={server.git.branch} readOnly />
           </div>
+
+          <Textarea
+            label="Ignored Paths"
+            value={server.git.ignoredPaths?.join('\n') || ''}
+            readOnly
+            rows={5}
+            className="font-mono text-xs"
+          />
         </div>
       </Card>
 
-      {/* Git Status Modal */}
-      <Modal
-        isOpen={gitStatusOpen}
-        onClose={() => setGitStatusOpen(false)}
-        title="Git Status"
-        size="lg"
-      >
-        <div className="space-y-4">
+      <Modal isOpen={gitStatusOpen} onClose={() => setGitStatusOpen(false)} title="Git Working Tree Status" size="lg">
+        <div className="space-y-3">
           {gitStatusLoading ? (
             <div className="flex items-center justify-center py-8">
-              <Loader2 className="w-8 h-8 animate-spin text-accent-primary" />
+              <Loader2 className="h-6 w-6 animate-spin text-accent-primary" />
             </div>
           ) : gitStatus.length === 0 ? (
-            <div className="text-center py-8 text-text-muted">
-              <CheckCircle className="w-12 h-12 mx-auto text-green-400 mb-2" />
-              <p>Working tree clean - no changes</p>
+            <div className="py-8 text-center text-sm text-text-muted">
+              <CheckCircle className="mx-auto mb-2 h-9 w-9 text-semantic-success" />
+              <p>Working tree clean — no pending changes.</p>
             </div>
           ) : (
-            <div className="space-y-2 max-h-[50vh] overflow-y-auto">
+            <div className="max-h-[50vh] space-y-2 overflow-y-auto">
               {gitStatus.map((file, index) => (
-                <div key={index} className="flex items-center gap-3 p-3 bg-bg-tertiary/50 rounded-lg border border-border-primary">
-                  <span className={cn(
-                    'px-2 py-1 rounded text-xs font-medium',
-                    file.staged ? 'bg-green-500/10 text-green-400 border-green-500/20' : 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20'
-                  )}>
+                <div
+                  key={`${file.path}-${index}`}
+                  className="flex items-center gap-3 rounded-lg border border-border-primary bg-bg-tertiary/50 p-2.5"
+                >
+                  <Badge variant={file.staged ? 'success' : 'warning'} size="sm">
                     {file.staged ? 'Staged' : 'Unstaged'}
-                  </span>
-                  <code className="font-mono text-sm text-text-primary flex-1 truncate">{file.path}</code>
-                  <Badge variant="neutral" className="font-mono">{file.status}</Badge>
+                  </Badge>
+                  <code className="flex-1 truncate font-mono text-xs text-text-primary">{file.path}</code>
+                  <Badge variant="neutral" size="sm">
+                    {file.status}
+                  </Badge>
                 </div>
               ))}
             </div>

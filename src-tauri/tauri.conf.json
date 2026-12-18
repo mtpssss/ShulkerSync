@@ -31,7 +31,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["msi"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -40,8 +40,8 @@
       "icons/icon.ico"
     ],
     "windows": {
-      "nsis": {
-        "installerIcon": "icons/icon.ico"
+      "wix": {
+        "language": "en-US"
       }
     },
     "macOS": {

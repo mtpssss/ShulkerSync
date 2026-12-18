@@ -1,12 +1,9 @@
 import { useState, useMemo, useEffect, useCallback, type ChangeEvent } from 'react';
-import { useNavigate, useParams, Outlet } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   Server,
   Plus,
   Search,
-  Filter,
-  ChevronDown,
-  ChevronUp,
   Play,
   Square,
   RotateCcw,
@@ -20,30 +17,48 @@ import {
   ExternalLink,
   Download,
   FolderOpen,
-  Copy,
-  Check,
-  X,
-  Loader2,
   PackagePlus,
+  Shield,
+  Copy,
+  Users,
+  FileCode2,
+  Loader2,
+  Globe,
+  Check,
+  Wifi,
 } from 'lucide-react';
-import { invoke } from '@tauri-apps/api/core';
-import { cn } from '../lib/utils';
-import { Card, StatCard } from '../components/ui/Card';
-import { Button, IconButton, SplitButton, ToggleButton } from '../components/ui/Button';
+import { AnimatePresence, motion } from 'framer-motion';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { cn, generateId } from '../lib/utils';
+import { Button } from '../components/ui/Button';
 import { Input, Select, Combobox, Checkbox, Switch, Textarea } from '../components/ui/Input';
 import { Badge, StatusBadge } from '../components/ui/Badge';
-import { Modal, ConfirmDialog, Drawer } from '../components/ui/Portal';
+import { Modal, ConfirmDialog } from '../components/ui/Portal';
 import { DropdownMenu } from '../components/ui/DropdownMenu';
-import { useServersStore, useUIStore } from '../lib/store';
+import { InteractiveGlassCard } from '../components/ui/InteractiveGlassCard';
+import { DotMatrixWaveform } from '../components/ui/DotMatrixWaveform';
+import { RollingNumber } from '../components/ui/RollingNumber';
+import { AsciiEmptyState, MinecraftPixelIcon, serverTypeToPixelIcon } from '../components/ui/MinecraftArt';
+import { DualRamSlider } from '../components/minecraft/DualRamSlider';
+import { useGithubAccountStore, useServersStore } from '../lib/store';
+import { useServerEventsStore } from '../lib/serverEvents';
 import { useToast } from '../components/ui/Toast';
-import { formatUptime, formatBytes, getServerTypeColor, getServerTypeBadge } from '../lib/utils';
 import {
   createServer as createServerCommand,
   deleteServer as deleteServerCommand,
+  duplicateServer as duplicateServerCommand,
+  getServerTunnelStatuses,
+  materializeSharedServer,
+  openExternalUrl,
+  openLocalFolder,
   restartServer as restartServerCommand,
   startServer as startServerCommand,
+  startServerTunnel,
   stopServer as stopServerCommand,
+  stopServerTunnel,
   suggestServerDirectory,
+  testDuckDns,
   updateServer as updateServerCommand,
 } from '../lib/minecraftApi';
 import {
@@ -54,10 +69,14 @@ import {
   DEFAULT_GIT_CONFIG,
   DEFAULT_BACKUP_CONFIG,
   DEFAULT_MEMORY_CONFIG,
-  SERVER_TYPE_JAVA_REQUIREMENTS,
 } from '../lib/types';
-import type { ServerConfig, ServerStatus, ServerType, MemoryConfig, GitConfig, BackupConfig, JavaConfig, ServerNetwork } from '../lib/types';
-import { generateId } from '../lib/utils';
+import type {
+  DomainAccessMode,
+  ServerConfig,
+  ServerStatus,
+  ServerTunnelStatus,
+  ServerType,
+} from '../lib/types';
 import { CoreVersionSelector, MODDED_LOADERS } from '../components/minecraft/CoreVersionSelector';
 import { ModrinthModPicker } from '../components/minecraft/ModrinthModPicker';
 import type { ModrinthModSelection } from '../lib/minecraftApi';
@@ -77,7 +96,31 @@ export function ServersList() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerConfig | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState<string | null>(null);
+  const [tunnelStatuses, setTunnelStatuses] = useState<Record<string, ServerTunnelStatus>>({});
+  const isGuest = useGithubAccountStore(state => state.authMode === 'guest');
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    getServerTunnelStatuses()
+      .then(setTunnelStatuses)
+      .catch(() => {});
+    let unlisten: (() => void) | null = null;
+    void listen<ServerTunnelStatus>('server-tunnel-status', event => {
+      const st = event.payload;
+      setTunnelStatuses(prev => ({ ...prev, [st.serverId]: st }));
+    }).then(fn => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    const openHandler = () => setCreateOpen(true);
+    window.addEventListener('open-create-server', openHandler);
+    return () => window.removeEventListener('open-create-server', openHandler);
+  }, []);
 
   const serverList = useMemo(() => {
     let list = Object.values(servers);
@@ -146,7 +189,11 @@ export function ServersList() {
     navigate(`/servers/${newServer.id}`);
   };
 
-  const handleUpdateServer = (config: Partial<ServerConfig>) => {
+  const handleUpdateServer = (
+    config: Partial<ServerConfig>,
+    _selectedMods: ModrinthModSelection[] = [],
+    serverIcon?: number[],
+  ) => {
     if (!editingServer) return;
     const updatedServer: ServerConfig = {
       ...editingServer,
@@ -157,7 +204,7 @@ export function ServersList() {
       git: { ...editingServer.git, ...config.git },
       backups: { ...editingServer.backups, ...config.backups },
     };
-    return updateServerCommand(updatedServer).then(() => {
+    return updateServerCommand(updatedServer, serverIcon).then(() => {
       updateServer(editingServer.id, updatedServer);
       setEditingServer(null);
       addToast({ type: 'success', title: 'Server updated', message: 'Changes saved successfully' });
@@ -183,10 +230,82 @@ export function ServersList() {
   };
 
   const handleStart = async (id: string) => {
+    const target = servers[id];
     updateStatus(id, { state: 'starting' });
     try {
-      await startServerCommand(id);
+      if (target && (target.sharedOwner || target.serverDir.replace(/\\/g, '/').startsWith('Shared/'))) {
+        addToast({
+          type: 'info',
+          title: 'Preparing shared server…',
+          message: `Syncing files from @${target.sharedOwner || 'owner'} before launch.`,
+        });
+        const materialized = await materializeSharedServer(target);
+        updateServer(id, {
+          serverDir: materialized.serverDir,
+          serverJar: materialized.serverJar || target.serverJar,
+        });
+      }
+      try {
+        await startServerCommand(id);
+      } catch (startErr) {
+        if (target && String(startErr).toLowerCase().includes('server not found')) {
+          const materialized = await materializeSharedServer(target);
+          updateServer(id, {
+            serverDir: materialized.serverDir,
+            serverJar: materialized.serverJar || target.serverJar,
+          });
+          await startServerCommand(id);
+        } else {
+          throw startErr;
+        }
+      }
       updateStatus(id, { state: 'running', startTime: new Date() });
+      const domainAccess = target?.network.domainAccess;
+      if (target && domainAccess && (domainAccess.mode === 'playit' || domainAccess.mode === 'duckdns')) {
+        setTunnelStatuses(prev => ({
+          ...prev,
+          [id]: {
+            serverId: id,
+            mode: domainAccess.mode,
+            running: true,
+            publicAddress: domainAccess.publicAddress || null,
+            claimUrl: null,
+            upnpMapped: false,
+            lastMessage:
+              domainAccess.mode === 'playit'
+                ? 'Starting Playit.gg tunnel…'
+                : 'Starting DuckDNS & UPnP…',
+            lastError: null,
+          },
+        }));
+        void startServerTunnel({
+          serverId: id,
+          mode: domainAccess.mode,
+          domain: domainAccess.duckdnsDomain,
+          currentIp: domainAccess.duckdnsIp,
+          token: domainAccess.duckdnsToken,
+          port: target.network.port || 25565,
+          autoUpnp: domainAccess.autoUpnp ?? true,
+        })
+          .then(st => {
+            setTunnelStatuses(prev => ({ ...prev, [id]: st }));
+          })
+          .catch(err => {
+            setTunnelStatuses(prev => ({
+              ...prev,
+              [id]: {
+                ...(prev[id] ?? { serverId: id, mode: domainAccess.mode, running: false }),
+                running: false,
+                lastError: String(err),
+              },
+            }));
+            addToast({
+              type: 'warning',
+              title: domainAccess.mode === 'playit' ? 'Playit.gg tunnel notice' : 'DuckDNS notice',
+              message: String(err),
+            });
+          });
+      }
     } catch (cause) {
       updateStatus(id, { state: 'error' });
       addToast({ type: 'error', title: 'Server failed to start', message: String(cause) });
@@ -195,8 +314,28 @@ export function ServersList() {
 
   const handleStop = async (id: string) => {
     updateStatus(id, { state: 'stopping' });
+    const hasTunnel =
+      tunnelStatuses[id]?.running ||
+      (servers[id]?.network.domainAccess?.mode &&
+        servers[id].network.domainAccess!.mode !== 'local');
+    if (hasTunnel) {
+      setTunnelStatuses(prev => ({
+        ...prev,
+        [id]: {
+          ...(prev[id] ?? {
+            serverId: id,
+            mode: servers[id]?.network.domainAccess?.mode || 'playit',
+            running: true,
+          }),
+          lastMessage: 'Stopping tunnel…',
+        },
+      }));
+    }
     try {
       await stopServerCommand(id);
+      if (isTauri() && hasTunnel) {
+        await stopServerTunnel(id).catch(() => {});
+      }
       updateStatus(id, { state: 'stopped' });
     } catch (cause) {
       updateStatus(id, { state: 'error' });
@@ -215,131 +354,241 @@ export function ServersList() {
     }
   };
 
+  const handleOpenFolder = async (dir: string) => {
+    try {
+      await openLocalFolder(dir);
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not open folder', message: String(cause) });
+    }
+  };
+
+  const handleDuplicateServer = async (source: ServerConfig) => {
+    try {
+      const raw = await duplicateServerCommand(source.id);
+      const newId = typeof raw.id === 'string' ? raw.id : generateId('srv_');
+      const newName = typeof raw.name === 'string' ? raw.name : `${source.name} (Copy)`;
+      const newDir = typeof raw.server_dir === 'string' ? raw.server_dir : source.serverDir;
+      const newPort = typeof raw.port === 'number' ? raw.port : source.network.port + 1;
+      const cloned: ServerConfig = {
+        ...source,
+        id: newId,
+        name: newName,
+        serverDir: newDir,
+        network: { ...source.network, port: newPort },
+        git: { ...source.git, enabled: false, repoUrl: undefined, autoSync: false },
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+      addServer(cloned);
+      addToast({
+        type: 'success',
+        title: 'Server duplicated',
+        message: `${cloned.name} created in ${cloned.serverDir}`,
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Duplicate failed', message: String(cause) });
+    }
+  };
+
   return (
     <div className="h-full flex flex-col">
-      {/* Toolbar */}
-      <div className="flex flex-col sm:flex-row sm:items-center gap-4 mb-6 p-4 bg-bg-secondary/50 rounded-xl border border-border-primary">
-        <div className="flex-1 flex items-center gap-3 min-w-0">
-          <div className="relative flex-1 max-w-xs sm:max-w-md">
-            <Input
-              placeholder="Search servers..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              leftIcon={<Search className="w-4 h-4" />}
-              className="max-w-full"
-            />
-          </div>
-          <Select
-            value={filterType}
-            onChange={(e) => setFilterType(e.target.value)}
-            options={[
-              { value: 'all', label: 'All Types' },
-              ...types.map(t => ({ value: t, label: SERVER_TYPE_LABELS[t] })),
-            ]}
-            className="w-40"
-          />
-          <Select
-            value={filterState}
-            onChange={(e) => setFilterState(e.target.value)}
-            options={[
-              { value: 'all', label: 'All States' },
-              ...states.map(s => ({ value: s, label: s.charAt(0).toUpperCase() + s.slice(1) })),
-            ]}
-            className="w-36"
-          />
-        </div>
-        <div className="flex items-center gap-2">
-          <ToggleButton
-            pressed={viewMode === 'grid'}
-            onChange={(v) => setViewMode(v ? 'grid' : 'list')}
-            variant="secondary"
-            size="sm"
+      {/* Aligned Spatial Glass Toolbar — Every control exact h-10 with gap-2.5 */}
+      <div className="glass mb-6 flex flex-wrap items-center gap-2.5 rounded-2xl p-3.5">
+        <Input
+          placeholder="Search servers by name, version, or folder…"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          leftIcon={<Search className="h-4 w-4" />}
+          clearable
+          className="min-w-[220px] flex-1"
+        />
+
+        <Select
+          value={filterType}
+          onChange={(e) => setFilterType(e.target.value)}
+          options={[
+            { value: 'all', label: 'All Types' },
+            ...types.map(t => ({ value: t, label: SERVER_TYPE_LABELS[t] })),
+          ]}
+          fullWidth={false}
+          className="w-40 shrink-0"
+        />
+
+        <Select
+          value={filterState}
+          onChange={(e) => setFilterState(e.target.value)}
+          options={[
+            { value: 'all', label: 'All States' },
+            ...states.map(s => ({ value: s, label: s.charAt(0).toUpperCase() + s.slice(1).replace('_', ' ') })),
+          ]}
+          fullWidth={false}
+          className="w-36 shrink-0"
+        />
+
+        {/* Unified h-10 View Switcher */}
+        <div
+          role="group"
+          aria-label="View mode"
+          className="flex h-10 shrink-0 items-center gap-1 rounded-xl border border-border-primary bg-bg-tertiary/60 p-1"
+        >
+          <button
+            type="button"
+            onClick={() => setViewMode('grid')}
             aria-label="Grid view"
+            aria-pressed={viewMode === 'grid'}
+            className={cn(
+              'flex h-8 w-8 items-center justify-center rounded-lg transition-all duration-150 active:scale-[0.95]',
+              viewMode === 'grid'
+                ? 'bg-accent-primary text-text-inverse shadow-glow'
+                : 'text-text-muted hover:text-text-primary'
+            )}
           >
-            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <rect x="3" y="3" width="7" height="7" rx="1" />
-              <rect x="14" y="3" width="7" height="7" rx="1" />
-              <rect x="3" y="14" width="7" height="7" rx="1" />
-              <rect x="14" y="14" width="7" height="7" rx="1" />
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
             </svg>
-          </ToggleButton>
-          <ToggleButton
-            pressed={viewMode === 'list'}
-            onChange={(v) => setViewMode(v ? 'list' : 'grid')}
-            variant="secondary"
-            size="sm"
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('list')}
             aria-label="List view"
+            aria-pressed={viewMode === 'list'}
+            className={cn(
+              'flex h-8 w-8 items-center justify-center rounded-lg transition-all duration-150 active:scale-[0.95]',
+              viewMode === 'list'
+                ? 'bg-accent-primary text-text-inverse shadow-glow'
+                : 'text-text-muted hover:text-text-primary'
+            )}
           >
-            <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <line x1="3" y1="6" x2="21" y2="6" />
-              <line x1="3" y1="12" x2="21" y2="12" />
-              <line x1="3" y1="18" x2="21" y2="18" />
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="4" y1="6" x2="20" y2="6" strokeLinecap="round" />
+              <line x1="4" y1="12" x2="20" y2="12" strokeLinecap="round" />
+              <line x1="4" y1="18" x2="20" y2="18" strokeLinecap="round" />
             </svg>
-          </ToggleButton>
-          <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setCreateOpen(true)}>
-            New Server
-          </Button>
+          </button>
         </div>
+
+        <Button
+          variant="primary"
+          leftIcon={<Plus className="h-4 w-4" />}
+          onClick={() => setCreateOpen(true)}
+          className="shrink-0"
+        >
+          New Server
+        </Button>
       </div>
 
       {/* Server Grid/List */}
       <div className="flex-1 overflow-auto">
         {serverList.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-full py-12 text-center">
-            <Server className="w-16 h-16 text-text-muted/50 mb-4" />
-            <h3 className="text-xl font-medium text-text-primary mb-2">
-              {searchQuery || filterType !== 'all' || filterState !== 'all'
-                ? 'No servers match your filters'
-                : 'No servers yet'}
-            </h3>
-            <p className="text-text-muted mb-6 max-w-sm">
-              {searchQuery || filterType !== 'all' || filterState !== 'all'
-                ? 'Try adjusting your search or filters'
-                : 'Create your first Minecraft server to get started'}
-            </p>
-            <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setCreateOpen(true)}>
-              {searchQuery || filterType !== 'all' || filterState !== 'all' ? 'Clear Filters' : 'Create Server'}
-            </Button>
+          <div className="py-8">
+            <AsciiEmptyState
+              preset="shulker"
+              tag={searchQuery || filterType !== 'all' || filterState !== 'all' ? 'NO MATCHES' : 'SHULKER SLEEPING'}
+              title={
+                searchQuery || filterType !== 'all' || filterState !== 'all'
+                  ? 'No servers match your filters'
+                  : 'No servers configured yet'
+              }
+              description={
+                searchQuery || filterType !== 'all' || filterState !== 'all'
+                  ? 'Try clearing your search query or status filters.'
+                  : 'Create your first local Minecraft server or sync shared servers from Friends & ACL.'
+              }
+              action={
+                searchQuery || filterType !== 'all' || filterState !== 'all' ? (
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setFilterType('all');
+                      setFilterState('all');
+                    }}
+                  >
+                    Clear Filters
+                  </Button>
+                ) : (
+                  <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setCreateOpen(true)}>
+                    Create Server
+                  </Button>
+                )
+              }
+            />
           </div>
         ) : (
           viewMode === 'grid' ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {serverList.map(server => (
-                <ServerCard
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5 pb-4">
+              {serverList.map((server, idx) => (
+                <motion.div
                   key={server.id}
-                  server={server}
-                  status={statuses[server.id]}
-                  selected={selectedServerId === server.id}
-                  onSelect={() => selectServer(server.id)}
-                  onStart={() => handleStart(server.id)}
-                  onStop={() => handleStop(server.id)}
-                  onRestart={() => handleRestart(server.id)}
-                  onSettings={() => setEditingServer(server)}
-                  onDelete={() => handleDeleteServer(server.id)}
-                  onConsole={() => navigate(`/servers/${server.id}/console`)}
-                  onLogs={() => navigate(`/servers/${server.id}/logs`)}
-                  onSync={() => navigate(`/servers/${server.id}/sync`)}
-                />
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.22, delay: Math.min(idx * 0.035, 0.25), ease: [0.22, 1, 0.36, 1] }}
+                  className="h-full"
+                >
+                  <ServerCard
+                    server={server}
+                    status={statuses[server.id]}
+                    tunnelStatus={tunnelStatuses[server.id] ?? null}
+                    selected={selectedServerId === server.id}
+                    onSelect={() => {
+                      selectServer(server.id);
+                      navigate(`/servers/${server.id}`);
+                    }}
+                    onStart={() => handleStart(server.id)}
+                    onStop={() => handleStop(server.id)}
+                    onRestart={() => handleRestart(server.id)}
+                    onSettings={() => setEditingServer(server)}
+                    onDelete={() => handleDeleteServer(server.id)}
+                    onOpenFolder={() => void handleOpenFolder(server.serverDir)}
+                    onDuplicate={() => void handleDuplicateServer(server)}
+                    onPlayers={() => navigate(`/servers/${server.id}/players`)}
+                    onProperties={() => navigate(`/servers/${server.id}/properties`)}
+                    onConsole={() => navigate(`/servers/${server.id}/console`)}
+                    onLogs={() => navigate(`/servers/${server.id}/logs`)}
+                    onSync={() => navigate(`/servers/${server.id}/sync`)}
+                    onBackups={() => navigate(`/servers/${server.id}/backups`)}
+                    isGuest={isGuest}
+                  />
+                </motion.div>
               ))}
             </div>
           ) : (
-            <div className="space-y-2">
-              {serverList.map(server => (
-                <ServerRow
+            <div className="space-y-3 pb-4">
+              {serverList.map((server, idx) => (
+                <motion.div
                   key={server.id}
-                  server={server}
-                  status={statuses[server.id]}
-                  selected={selectedServerId === server.id}
-                  onSelect={() => selectServer(server.id)}
-                  onStart={() => handleStart(server.id)}
-                  onStop={() => handleStop(server.id)}
-                  onRestart={() => handleRestart(server.id)}
-                  onSettings={() => setEditingServer(server)}
-                  onDelete={() => handleDeleteServer(server.id)}
-                  onConsole={() => navigate(`/servers/${server.id}/console`)}
-                  onLogs={() => navigate(`/servers/${server.id}/logs`)}
-                  onSync={() => navigate(`/servers/${server.id}/sync`)}
-                />
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.22), ease: [0.22, 1, 0.36, 1] }}
+                >
+                  <ServerRow
+                    server={server}
+                    status={statuses[server.id]}
+                    tunnelStatus={tunnelStatuses[server.id] ?? null}
+                    selected={selectedServerId === server.id}
+                    onSelect={() => {
+                      selectServer(server.id);
+                      navigate(`/servers/${server.id}`);
+                    }}
+                    onStart={() => handleStart(server.id)}
+                    onStop={() => handleStop(server.id)}
+                    onRestart={() => handleRestart(server.id)}
+                    onSettings={() => setEditingServer(server)}
+                    onDelete={() => handleDeleteServer(server.id)}
+                    onOpenFolder={() => void handleOpenFolder(server.serverDir)}
+                    onDuplicate={() => void handleDuplicateServer(server)}
+                    onPlayers={() => navigate(`/servers/${server.id}/players`)}
+                    onProperties={() => navigate(`/servers/${server.id}/properties`)}
+                    onConsole={() => navigate(`/servers/${server.id}/console`)}
+                    onLogs={() => navigate(`/servers/${server.id}/logs`)}
+                    onSync={() => navigate(`/servers/${server.id}/sync`)}
+                    onBackups={() => navigate(`/servers/${server.id}/backups`)}
+                    isGuest={isGuest}
+                  />
+                </motion.div>
               ))}
             </div>
           )
@@ -389,14 +638,22 @@ interface ServerCardProps {
   onRestart: () => void;
   onSettings: () => void;
   onDelete: () => void;
+  onOpenFolder: () => void;
+  onDuplicate: () => void;
+  onPlayers: () => void;
+  onProperties: () => void;
   onConsole: () => void;
   onLogs: () => void;
   onSync: () => void;
+  onBackups: () => void;
+  isGuest: boolean;
+  tunnelStatus?: ServerTunnelStatus | null;
 }
 
 function ServerCard({
   server,
   status,
+  tunnelStatus,
   selected,
   onSelect,
   onStart,
@@ -404,53 +661,196 @@ function ServerCard({
   onRestart,
   onSettings,
   onDelete,
+  onOpenFolder,
+  onDuplicate,
+  onPlayers,
+  onProperties,
   onConsole,
   onLogs,
   onSync,
+  onBackups,
+  isGuest,
 }: ServerCardProps) {
   const state = status?.state || 'stopped';
-  const syncStatus = status?.sync_status || 'idle';
+  const syncStatus = status?.syncStatus || 'idle';
   const isRunning = state === 'running';
-  const canStart = state === 'stopped' || state === 'error';
-  const canStop = isRunning;
-  const canRestart = isRunning;
+  const [copiedAddr, setCopiedAddr] = useState(false);
+  const eventSignal = useServerEventsStore(s => s.signals[server.id] ?? null);
+
+  const configuredDomain = (() => {
+    const da = server.network.domainAccess;
+    if (tunnelStatus?.publicAddress) return tunnelStatus.publicAddress;
+    if (da?.mode === 'duckdns' && da.duckdnsDomain?.trim()) {
+      const sub = da.duckdnsDomain.trim().replace(/\.duckdns\.org$/i, '');
+      const port = server.network.port || 25565;
+      return port === 25565 ? `${sub}.duckdns.org` : `${sub}.duckdns.org:${port}`;
+    }
+    if (da?.mode === 'playit' && da.publicAddress?.trim()) {
+      return da.publicAddress.trim();
+    }
+    return null;
+  })();
+  const launchProgress = useServerEventsStore(s => s.launchProgress[server.id] ?? null);
+  const acl = server.aclPermissions;
+  const allowStartStop = acl ? acl.canStartStop : true;
+  const allowSync = !isGuest && (acl ? acl.canSyncWorld : true);
+  const allowEdit = acl ? acl.canEditConfigMods : true;
+  const allowLogs = acl ? acl.canViewLogs : true;
+
+  const canStart = allowStartStop && (state === 'stopped' || state === 'error');
+  const canStop = allowStartStop && isRunning;
+  const canRestart = allowStartStop && isRunning;
 
   return (
-    <Card
-      variant={selected ? 'elevated' : 'default'}
-      padding="md"
-      className={cn(
-        'flex flex-col h-full cursor-pointer transition-all',
-        selected && 'border-accent-primary/30 shadow-glow',
-        'hover:border-border-secondary'
-      )}
+    <InteractiveGlassCard
+      padding="lg"
+      tiltDegree={5.5}
+      hoverLift={-5}
+      hoverScale={1.012}
+      selected={selected}
+      className="h-full cursor-pointer"
       onClick={onSelect}
     >
-      <div className="flex items-start gap-3">
-        <div className="flex-shrink-0 w-12 h-12 rounded-xl bg-accent-primary/10 flex items-center justify-center">
-          <Server className="w-6 h-6 text-accent-primary" />
+      <div className="flex items-start gap-3.5">
+        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-border-secondary bg-bg-tertiary/75 shadow-sm">
+          <MinecraftPixelIcon type={serverTypeToPixelIcon(server.type)} className="h-6 w-6" />
         </div>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <h3 className="font-semibold text-text-primary truncate">{server.name}</h3>
-            <Badge variant="neutral" className={getServerTypeBadge(server.type)}>{server.type}</Badge>
-            <Badge variant="neutral" className="font-mono text-xs">{server.version}</Badge>
+        <div className="min-w-0 flex-1">
+          <h3 className="truncate text-base font-semibold tracking-tight text-text-primary">
+            {server.name}
+          </h3>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <Badge variant="neutral" size="sm" className="uppercase tracking-wider text-[10px] font-mono">
+              {server.type}
+            </Badge>
+            <Badge variant="neutral" size="sm" className="font-mono text-xs tabular-nums">
+              {server.version}
+            </Badge>
           </div>
-          <p className="text-sm text-text-muted mt-1 truncate">{server.serverDir}</p>
         </div>
       </div>
 
-      <StatusBadge state={state} syncStatus={syncStatus} className="mt-3" />
+      <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-border-primary bg-bg-tertiary/45 px-3 py-2 font-mono text-xs text-text-secondary tabular-nums">
+        <span>
+          <RollingNumber value={server.memory.min} /> – <RollingNumber value={server.memory.max} />
+        </span>
+        <span className="text-text-muted">
+          :<RollingNumber value={server.network.port} />
+        </span>
+      </div>
 
-      <div className="mt-auto pt-3 border-t border-border-primary space-y-2">
+      {(configuredDomain || tunnelStatus?.claimUrl || server.network.domainAccess?.mode === 'playit') && (
+        <div
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-border-primary bg-bg-tertiary/40 px-3 py-1.5 font-mono text-[11px]"
+          onClick={e => e.stopPropagation()}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {tunnelStatus?.lastMessage?.toLowerCase().includes('starting') ||
+            tunnelStatus?.lastMessage?.toLowerCase().includes('stopping') ||
+            tunnelStatus?.lastMessage?.toLowerCase().includes('downloading') ||
+            tunnelStatus?.lastMessage?.toLowerCase().includes('connecting') ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent-primary" />
+            ) : (
+              <Globe
+                className={cn(
+                  'h-3.5 w-3.5 shrink-0',
+                  tunnelStatus?.running ? 'text-semantic-success' : 'text-text-muted',
+                )}
+              />
+            )}
+            <span className="truncate text-text-primary">
+              {tunnelStatus?.lastMessage?.toLowerCase().includes('stopping')
+                ? 'Stopping tunnel…'
+                : tunnelStatus?.lastMessage?.toLowerCase().includes('starting') ||
+                    tunnelStatus?.lastMessage?.toLowerCase().includes('downloading') ||
+                    tunnelStatus?.lastMessage?.toLowerCase().includes('connecting')
+                  ? tunnelStatus.lastMessage
+                  : configuredDomain ||
+                    (tunnelStatus?.claimUrl
+                      ? 'Activate Playit.gg domain →'
+                      : tunnelStatus?.lastMessage || 'Playit.gg tunnel (auto on start)')}
+            </span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {tunnelStatus?.claimUrl && (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(tunnelStatus.claimUrl!)}
+                className="rounded-md border border-accent-primary/40 bg-accent-primary/15 px-2 py-0.5 text-[10px] font-semibold text-text-primary hover:bg-accent-primary/25 transition-colors"
+              >
+                Activate
+              </button>
+            )}
+            {configuredDomain && (
+              <button
+                type="button"
+                title="Copy server address"
+                onClick={() => {
+                  void navigator.clipboard.writeText(configuredDomain);
+                  setCopiedAddr(true);
+                  window.setTimeout(() => setCopiedAddr(false), 1600);
+                }}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-text-secondary hover:bg-bg-secondary hover:text-text-primary transition-colors"
+              >
+                {copiedAddr ? (
+                  <Check className="h-3 w-3 text-semantic-success" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {server.sharedOwner && (
+        <p className="mt-2.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-text-secondary">
+          <Shield className="h-3.5 w-3.5" />
+          shared by @{server.sharedOwner}
+        </p>
+      )}
+
+      {launchProgress && (
+        <div className="mt-3 rounded-xl border border-border-secondary bg-bg-tertiary/65 p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+            <span className="truncate text-text-secondary">{launchProgress.message}</span>
+            <span className="shrink-0 font-semibold text-text-primary tabular-nums">
+              <RollingNumber value={launchProgress.percent} />%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-bg-primary/80">
+            <div
+              className="h-full rounded-full bg-accent-primary transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(5, launchProgress.percent))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="mt-3.5 flex items-center justify-between gap-2">
+        <StatusBadge state={state} syncStatus={syncStatus} />
+        <DotMatrixWaveform
+          active={isRunning}
+          state={state}
+          tps={status?.tps ?? 20}
+          eventSignal={eventSignal}
+          columns={16}
+          rows={4}
+          height={18}
+          className="w-[76px]"
+        />
+      </div>
+
+      <div className="mt-auto space-y-2.5 pt-4">
         <div className="flex gap-2">
           <Button
-            variant={canStart ? 'success' : 'secondary'}
+            variant={canStart ? 'primary' : 'secondary'}
             size="sm"
             fullWidth
-            leftIcon={<Play className="w-3.5 h-3.5" />}
+            leftIcon={<Play className="h-3.5 w-3.5" />}
             onClick={(e) => { e.stopPropagation(); onStart(); }}
             disabled={!canStart}
+            title={!allowStartStop ? 'Blocked by server ACL' : undefined}
           >
             Start
           </Button>
@@ -458,19 +858,20 @@ function ServerCard({
             variant={canStop ? 'danger' : 'secondary'}
             size="sm"
             fullWidth
-            leftIcon={<Square className="w-3.5 h-3.5" />}
+            leftIcon={<Square className="h-3.5 w-3.5" />}
             onClick={(e) => { e.stopPropagation(); onStop(); }}
             disabled={!canStop}
+            title={!allowStartStop ? 'Blocked by server ACL' : undefined}
           >
             Stop
           </Button>
         </div>
         <div className="flex gap-2">
           <Button
-            variant={canRestart ? 'secondary' : 'secondary'}
+            variant="secondary"
             size="sm"
             fullWidth
-            leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+            leftIcon={<RotateCcw className="h-3.5 w-3.5" />}
             onClick={(e) => { e.stopPropagation(); onRestart(); }}
             disabled={!canRestart}
           >
@@ -480,33 +881,50 @@ function ServerCard({
             variant="ghost"
             size="sm"
             fullWidth
-            leftIcon={<Terminal className="w-3.5 h-3.5" />}
+            leftIcon={<Terminal className="h-3.5 w-3.5" />}
             onClick={(e) => { e.stopPropagation(); onConsole(); }}
+            disabled={!allowLogs}
           >
             Console
           </Button>
         </div>
-        <div className="flex gap-2 pt-2 border-t border-border-primary">
+        <div
+          className="flex gap-2 border-t border-border-primary pt-2.5"
+          onClick={e => e.stopPropagation()}
+          onMouseDown={e => e.stopPropagation()}
+          onPointerDown={e => e.stopPropagation()}
+        >
           <DropdownMenu
-            trigger={
-              <Button variant="ghost" size="sm" fullWidth className="justify-start">
-                <MoreVertical className="w-3.5 h-3.5" />
-                <span className="flex-1 text-left">More</span>
-              </Button>
-            }
+            align="start"
+            fullWidth
+            className="w-56"
+            trigger={({ onClick, ref }) => (
+              <button
+                ref={ref}
+                type="button"
+                onClick={onClick}
+                className="btn btn-ghost btn-sm w-full justify-start px-2.5"
+              >
+                <MoreVertical className="h-3.5 w-3.5" />
+                <span className="flex-1 text-left">More Actions</span>
+              </button>
+            )}
             items={[
-              { label: 'Settings', onClick: onSettings, icon: <Settings className="w-4 h-4" /> },
-              { label: 'Logs', onClick: onLogs, icon: <FileText className="w-4 h-4" /> },
-              { label: 'Git Sync', onClick: onSync, icon: <GitBranch className="w-4 h-4" /> },
-              { label: 'Backups', onClick: () => {}, icon: <Database className="w-4 h-4" /> },
+              { label: 'Open Folder', onClick: onOpenFolder, icon: <FolderOpen className="h-4 w-4" /> },
+              { label: 'Players & Inspector', onClick: onPlayers, icon: <Users className="h-4 w-4" /> },
+              { label: 'server.properties', onClick: onProperties, icon: <FileCode2 className="h-4 w-4" />, disabled: !allowEdit },
+              { label: 'Create Backup', onClick: onBackups, icon: <Database className="h-4 w-4" /> },
+              { label: 'Duplicate Server', onClick: onDuplicate, icon: <Copy className="h-4 w-4" /> },
+              { label: 'Edit Settings', onClick: onSettings, icon: <Settings className="h-4 w-4" />, disabled: !allowEdit },
+              { label: isGuest ? 'Git Sync (Guest disabled)' : 'Git Sync', onClick: onSync, icon: <GitBranch className="h-4 w-4" />, disabled: !allowSync },
+              { label: 'Logs Archive', onClick: onLogs, icon: <FileText className="h-4 w-4" />, disabled: !allowLogs },
               { type: 'separator' },
-              { label: 'Duplicate', onClick: () => {}, icon: <Copy className="w-4 h-4" /> },
-              { label: 'Delete', onClick: onDelete, icon: <Trash2 className="w-4 h-4" />, danger: true },
+              { label: 'Delete Server', onClick: onDelete, icon: <Trash2 className="h-4 w-4" />, danger: true },
             ]}
           />
         </div>
       </div>
-    </Card>
+    </InteractiveGlassCard>
   );
 }
 
@@ -523,85 +941,112 @@ function ServerRow({
   onSelect,
   onStart,
   onStop,
-  onRestart,
   onSettings,
   onDelete,
+  onOpenFolder,
+  onDuplicate,
+  onPlayers,
+  onProperties,
   onConsole,
   onLogs,
   onSync,
+  onBackups,
+  isGuest,
 }: ServerRowProps) {
   const state = status?.state || 'stopped';
-  const syncStatus = status?.sync_status || 'idle';
+  const syncStatus = status?.syncStatus || 'idle';
   const isRunning = state === 'running';
-  const canStart = state === 'stopped' || state === 'error';
-  const canStop = isRunning;
-  const canRestart = isRunning;
+  const acl = server.aclPermissions;
+  const allowStartStop = acl ? acl.canStartStop : true;
+  const allowSync = !isGuest && (acl ? acl.canSyncWorld : true);
+  const allowEdit = acl ? acl.canEditConfigMods : true;
+  const allowLogs = acl ? acl.canViewLogs : true;
+  const canStart = allowStartStop && (state === 'stopped' || state === 'error');
+  const canStop = allowStartStop && isRunning;
 
   return (
-    <div
-      className={cn(
-        'flex items-center gap-4 p-3 rounded-xl transition-colors',
-        'hover:bg-bg-tertiary/50',
-        selected && 'bg-accent-primary/5 border border-accent-primary/20'
-      )}
+    <InteractiveGlassCard
+      padding="sm"
+      tiltDegree={1.6}
+      hoverLift={-2}
+      hoverScale={1.004}
+      selected={selected}
+      className="cursor-pointer"
       onClick={onSelect}
     >
-      <div className="w-10 h-10 rounded-lg bg-accent-primary/10 flex items-center justify-center flex-shrink-0">
-        <Server className="w-5 h-5 text-accent-primary" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2 flex-wrap">
-          <h3 className="font-semibold text-text-primary truncate">{server.name}</h3>
-          <Badge variant="neutral" className={getServerTypeBadge(server.type)}>{server.type}</Badge>
-          <Badge variant="neutral" className="font-mono text-xs">{server.version}</Badge>
+      <div className="flex items-center gap-4">
+        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-border-secondary bg-bg-tertiary/75">
+          <MinecraftPixelIcon type={serverTypeToPixelIcon(server.type)} className="h-5 w-5" />
         </div>
-        <p className="text-sm text-text-muted truncate">{server.serverDir}</p>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="truncate font-semibold text-text-primary">{server.name}</h3>
+            <Badge variant="neutral" size="sm" className="uppercase font-mono text-[10px]">{server.type}</Badge>
+            <Badge variant="neutral" size="sm" className="font-mono text-xs">{server.version}</Badge>
+          </div>
+          <p className="mt-0.5 truncate font-mono text-xs text-text-muted">
+            {server.memory.min}–{server.memory.max} · {server.serverDir}
+          </p>
+        </div>
+        <StatusBadge state={state} syncStatus={syncStatus} size="sm" showLabel />
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            variant={canStart ? 'primary' : 'ghost'}
+            size="sm"
+            leftIcon={<Play className="h-3.5 w-3.5" />}
+            onClick={(e) => { e.stopPropagation(); onStart(); }}
+            disabled={!canStart}
+          >
+            Start
+          </Button>
+          <Button
+            variant={canStop ? 'danger' : 'ghost'}
+            size="sm"
+            leftIcon={<Square className="h-3.5 w-3.5" />}
+            onClick={(e) => { e.stopPropagation(); onStop(); }}
+            disabled={!canStop}
+          >
+            Stop
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            leftIcon={<Terminal className="h-3.5 w-3.5" />}
+            onClick={(e) => { e.stopPropagation(); onConsole(); }}
+            disabled={!allowLogs}
+          >
+            Console
+          </Button>
+          <DropdownMenu
+            align="end"
+            className="w-52"
+            trigger={({ onClick, ref }) => (
+              <button
+                ref={ref}
+                type="button"
+                onClick={onClick}
+                className="btn btn-ghost btn-icon h-9 w-9"
+                aria-label="More Actions"
+              >
+                <MoreVertical className="h-4 w-4" />
+              </button>
+            )}
+            items={[
+              { label: 'Open Folder', onClick: onOpenFolder, icon: <FolderOpen className="h-4 w-4" /> },
+              { label: 'Players & Inspector', onClick: onPlayers, icon: <Users className="h-4 w-4" /> },
+              { label: 'server.properties', onClick: onProperties, icon: <FileCode2 className="h-4 w-4" />, disabled: !allowEdit },
+              { label: 'Create Backup', onClick: onBackups, icon: <Database className="h-4 w-4" /> },
+              { label: 'Duplicate Server', onClick: onDuplicate, icon: <Copy className="h-4 w-4" /> },
+              { label: 'Edit Settings', onClick: onSettings, icon: <Settings className="h-4 w-4" />, disabled: !allowEdit },
+              { label: isGuest ? 'Git Sync (Guest disabled)' : 'Git Sync', onClick: onSync, icon: <GitBranch className="h-4 w-4" />, disabled: !allowSync },
+              { label: 'Logs Archive', onClick: onLogs, icon: <FileText className="h-4 w-4" />, disabled: !allowLogs },
+              { type: 'separator' },
+              { label: 'Delete Server', onClick: onDelete, icon: <Trash2 className="h-4 w-4" />, danger: true },
+            ]}
+          />
+        </div>
       </div>
-      <StatusBadge state={state} syncStatus={syncStatus} size="sm" showLabel />
-      <div className="flex items-center gap-2 flex-shrink-0">
-        <Button
-          variant={canStart ? 'success' : 'ghost'}
-          size="sm"
-          leftIcon={<Play className="w-3.5 h-3.5" />}
-          onClick={(e) => { e.stopPropagation(); onStart(); }}
-          disabled={!canStart}
-        >
-          Start
-        </Button>
-        <Button
-          variant={canStop ? 'danger' : 'ghost'}
-          size="sm"
-          leftIcon={<Square className="w-3.5 h-3.5" />}
-          onClick={(e) => { e.stopPropagation(); onStop(); }}
-          disabled={!canStop}
-        >
-          Stop
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          leftIcon={<Terminal className="w-3.5 h-3.5" />}
-          onClick={(e) => { e.stopPropagation(); onConsole(); }}
-        >
-          Console
-        </Button>
-        <DropdownMenu
-          trigger={
-            <Button variant="ghost" size="icon" onClick={(e) => e.stopPropagation()}>
-              <MoreVertical className="w-4 h-4" />
-            </Button>
-          }
-          items={[
-            { label: 'Settings', onClick: onSettings, icon: <Settings className="w-4 h-4" /> },
-            { label: 'Logs', onClick: onLogs, icon: <FileText className="w-4 h-4" /> },
-            { label: 'Git Sync', onClick: onSync, icon: <GitBranch className="w-4 h-4" /> },
-            { label: 'Backups', onClick: () => {}, icon: <Database className="w-4 h-4" /> },
-            { type: 'separator' },
-            { label: 'Delete', onClick: onDelete, icon: <Trash2 className="w-4 h-4" />, danger: true },
-          ]}
-        />
-      </div>
-    </div>
+    </InteractiveGlassCard>
   );
 }
 
@@ -688,8 +1133,41 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
       setFormError(null);
       setServerDirTouched(false);
       setActiveTab('basic');
+      setCreateProgress(null);
     }
   }, [open, initialData]);
+
+  const [createProgress, setCreateProgress] = useState<{
+    percent: number;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open || !isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    void listen<{ serverId: string; stage: string; percent: number; message: string }>(
+      'server-create-progress',
+      event => {
+        setCreateProgress({
+          percent: event.payload.percent,
+          message: event.payload.message,
+        });
+      },
+    ).then(fn => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!loading) {
+      setCreateProgress(null);
+    } else if (!createProgress && !initialData) {
+      setCreateProgress({ percent: 8, message: 'Preparing server directory…' });
+    }
+  }, [loading, initialData]);
 
   const updateField = useCallback((path: string, value: unknown) => {
     setFormData(prev => {
@@ -810,7 +1288,8 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
 
   if (!open) return null;
 
-  const tabs = [
+  type ModalTabId = 'basic' | 'mods' | 'java' | 'network' | 'git' | 'backups';
+  const tabs: Array<{ id: ModalTabId; label: string; icon: typeof Server }> = [
     { id: 'basic', label: 'Basic', icon: Server },
     ...(!initialData && MODDED_LOADERS.includes(formData.type as ServerType)
       ? [{ id: 'mods' as const, label: 'Mods', icon: PackagePlus }]
@@ -858,75 +1337,122 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
       closeOnEscape={!loading}
     >
       <form onSubmit={handleSubmit} className="space-y-0">
-        {/* Tabs */}
-        <div className="tabs-list mb-0 -mx-4 max-w-[calc(100%+2rem)] overflow-x-auto whitespace-nowrap border-b border-border-primary px-4 pb-4 scrollbar-thin sm:-mx-6 sm:max-w-[calc(100%+3rem)] sm:px-6">
-          {tabs.map(tab => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id as typeof activeTab)}
-              className={cn(
-                'tab-trigger flex items-center gap-2',
-                activeTab === tab.id && 'data-[state=active]'
-              )}
-            >
-              <tab.icon className="w-4 h-4" />
-              {tab.label}
-            </button>
-          ))}
+        {/* Tabs with Smooth Shared-Layout Indicator */}
+        <div className="mb-2 overflow-x-auto pb-2 scrollbar-thin">
+          <div className="tabs-list w-max min-w-full">
+            {tabs.map(tab => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={cn(
+                    'relative flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium transition-colors select-none focus-visible:outline-none',
+                    isActive
+                      ? 'text-text-inverse font-semibold'
+                      : 'text-text-muted hover:text-text-primary',
+                  )}
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="create-server-modal-tab-indicator"
+                      transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                      className="absolute inset-0 rounded-lg bg-accent-primary shadow-[var(--shadow-accent-glow)]"
+                    />
+                  )}
+                  <span className="relative z-10 flex items-center gap-2">
+                    <tab.icon className="h-4 w-4" />
+                    <span>{tab.label}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Tab Content */}
-        <div className="max-h-[min(60vh,calc(100dvh-18rem))] space-y-5 overflow-y-auto py-5">
-          {activeTab === 'basic' && (
-            <BasicTab
-              formData={formData}
-              updateField={updateField}
-              lockCore={Boolean(initialData)}
-              onDirectoryTouched={() => setServerDirTouched(true)}
-              onMinecraftVersionChange={handleMinecraftVersionChange}
-              onLoaderChange={handleLoaderChange}
-            />
-          )}
-          {activeTab === 'mods' && !initialData && MODDED_LOADERS.includes(formData.type as ServerType) && (
-            <ModrinthModPicker
-              minecraftVersion={formData.version || ''}
-              loader={formData.type || 'fabric'}
-              selectedMods={selectedMods}
-              onAdd={mod => setSelectedMods(previous => [...previous, mod])}
-              onRemove={projectId => setSelectedMods(previous =>
-                previous.filter(mod => mod.projectId !== projectId)
+        {/* Animated Tab Content */}
+        <div className="max-h-[min(60vh,calc(100dvh-18rem))] overflow-y-auto py-4 pr-1">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 6, x: 6 }}
+              animate={{ opacity: 1, y: 0, x: 0 }}
+              exit={{ opacity: 0, y: -4, x: -6 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="space-y-5"
+            >
+              {activeTab === 'basic' && (
+                <BasicTab
+                  formData={formData}
+                  updateField={updateField}
+                  lockCore={Boolean(initialData)}
+                  onDirectoryTouched={() => setServerDirTouched(true)}
+                  onMinecraftVersionChange={handleMinecraftVersionChange}
+                  onLoaderChange={handleLoaderChange}
+                />
               )}
-            />
-          )}
-          {activeTab === 'java' && (
-            <JavaTab formData={formData} updateField={updateField} />
-          )}
-          {activeTab === 'network' && (
-            <NetworkTab
-              formData={formData}
-              updateField={updateField}
-              iconPreview={serverIconPreview}
-              onServerIconChange={handleServerIconChange}
-              showServerIcon={!initialData}
-            />
-          )}
-          {activeTab === 'git' && (
-            <GitTab formData={formData} updateField={updateField} />
-          )}
-          {activeTab === 'backups' && (
-            <BackupsTab formData={formData} updateField={updateField} />
-          )}
+              {activeTab === 'mods' && !initialData && MODDED_LOADERS.includes(formData.type as ServerType) && (
+                <ModrinthModPicker
+                  minecraftVersion={formData.version || ''}
+                  loader={formData.type || 'fabric'}
+                  selectedMods={selectedMods}
+                  onAdd={mod => setSelectedMods(previous => [...previous, mod])}
+                  onRemove={projectId => setSelectedMods(previous =>
+                    previous.filter(mod => mod.projectId !== projectId)
+                  )}
+                />
+              )}
+              {activeTab === 'java' && (
+                <JavaTab formData={formData} updateField={updateField} />
+              )}
+              {activeTab === 'network' && (
+                <NetworkTab
+                  formData={formData}
+                  updateField={updateField}
+                  iconPreview={serverIconPreview}
+                  onServerIconChange={handleServerIconChange}
+                  showServerIcon
+                />
+              )}
+              {activeTab === 'git' && (
+                <GitTab formData={formData} updateField={updateField} />
+              )}
+              {activeTab === 'backups' && (
+                <BackupsTab formData={formData} updateField={updateField} />
+              )}
+            </motion.div>
+          </AnimatePresence>
         </div>
+
+        {loading && createProgress && !initialData && (
+          <div className="mb-4 rounded-xl border border-accent-primary/35 bg-accent-primary/[0.06] px-4 py-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 font-mono text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent-primary" />
+                <span className="truncate text-text-primary">{createProgress.message}</span>
+              </div>
+              <span className="shrink-0 font-semibold text-text-primary tabular-nums">
+                <RollingNumber value={createProgress.percent} />%
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-bg-tertiary/80">
+              <div
+                className="h-full rounded-full bg-accent-primary shadow-glow transition-[width] duration-200 ease-out"
+                style={{ width: `${Math.min(100, Math.max(5, createProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {formError && (
-          <p role="alert" className="mx-6 mb-4 text-sm text-semantic-error">
+          <p role="alert" className="mb-4 rounded-xl border border-semantic-error/30 bg-semantic-error/10 px-4 py-2.5 text-sm text-semantic-error">
             {formError}
           </p>
         )}
 
         {/* Footer */}
-        <Modal.Footer className="sticky bottom-0 z-10 -mx-4 -mb-4 border-t border-border-primary bg-bg-secondary/95 px-4 pb-4 pt-4 backdrop-blur-xl sm:-mx-6 sm:-mb-6 sm:px-6">
+        <Modal.Footer className="-mx-6 -mb-6 mt-2">
           {initialData ? (
             <>
               <Button variant="secondary" onClick={onClose} disabled={loading}>
@@ -998,14 +1524,6 @@ function BasicTab({
       });
     }
   };
-  const memoryToGb = (value: string | undefined, fallback: number) => {
-    const amount = Number.parseFloat(value ?? '');
-    if (!Number.isFinite(amount)) return fallback;
-    const gigabytes = value?.toUpperCase().endsWith('M') ? amount / 1024 : amount;
-    return Math.min(64, Math.max(1, Math.round(gigabytes)));
-  };
-  const minMemoryGb = memoryToGb(formData.memory?.min, 1);
-  const maxMemoryGb = Math.max(minMemoryGb, memoryToGb(formData.memory?.max, 4));
 
   return (
     <div className="space-y-5">
@@ -1064,55 +1582,22 @@ function BasicTab({
         </Button>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <Input
-          label="Server JAR"
-          value={formData.serverJar as string}
-          onChange={(e) => updateField('serverJar', e.target.value)}
-          placeholder="server.jar"
-          disabled={lockCore}
-        />
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <label htmlFor="min-memory" className="label mb-0">Min Memory</label>
-            <span className="tabular-nums text-sm font-semibold text-accent-primary">{minMemoryGb} GB</span>
-          </div>
-          <input
-            id="min-memory"
-            className="memory-slider"
-            type="range"
-            min={1}
-            max={64}
-            step={1}
-            value={minMemoryGb}
-            style={{ background: `linear-gradient(to right, #22c55e ${((minMemoryGb - 1) / 63) * 100}%, #303640 ${((minMemoryGb - 1) / 63) * 100}%)` }}
-            onChange={event => {
-              const next = Number(event.target.value);
-              updateField('memory.min', `${next}G`);
-              if (next > maxMemoryGb) updateField('memory.max', `${next}G`);
-            }}
-          />
-          <p className="helper-text">Minimum Java heap allocation</p>
-        </div>
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <label htmlFor="max-memory" className="label mb-0">Max Memory</label>
-            <span className="tabular-nums text-sm font-semibold text-accent-primary">{maxMemoryGb} GB</span>
-          </div>
-          <input
-            id="max-memory"
-            className="memory-slider"
-            type="range"
-            min={minMemoryGb}
-            max={64}
-            step={1}
-            value={maxMemoryGb}
-            style={{ background: `linear-gradient(to right, #22c55e ${((maxMemoryGb - 1) / 63) * 100}%, #303640 ${((maxMemoryGb - 1) / 63) * 100}%)` }}
-            onChange={event => updateField('memory.max', `${Number(event.target.value)}G`)}
-          />
-          <p className="helper-text">Maximum Java heap allocation</p>
-        </div>
-      </div>
+      <Input
+        label="Server JAR"
+        value={formData.serverJar as string}
+        onChange={(e) => updateField('serverJar', e.target.value)}
+        placeholder="server.jar"
+        disabled={lockCore}
+      />
+
+      <DualRamSlider
+        minValue={formData.memory?.min}
+        maxValue={formData.memory?.max}
+        onChange={(nextMin, nextMax) => {
+          updateField('memory.min', nextMin);
+          updateField('memory.max', nextMax);
+        }}
+      />
     </div>
   );
 }
@@ -1174,6 +1659,68 @@ function NetworkTab({
   onServerIconChange: (event: ChangeEvent<HTMLInputElement>) => void;
   showServerIcon: boolean;
 }) {
+  const domainAccess = formData.network?.domainAccess ?? {
+    mode: 'local' as DomainAccessMode,
+    duckdnsDomain: '',
+    duckdnsToken: '',
+    autoUpnp: true,
+    publicAddress: '',
+  };
+  const [testingDuckDns, setTestingDuckDns] = useState(false);
+  const [duckTestResult, setDuckTestResult] = useState<string | null>(null);
+  const [duckTestError, setDuckTestError] = useState<string | null>(null);
+  const allServersMap = useServersStore(state => state.servers);
+  const currentPort = formData.network?.port || 25565;
+
+  const portConflictServer = useMemo(() => {
+    return Object.values(allServersMap).find(
+      s => s.id !== formData.id && (s.network?.port || 25565) === currentPort,
+    );
+  }, [allServersMap, formData.id, currentPort]);
+
+  const nextFreePort = useMemo(() => {
+    const used = new Set(
+      Object.values(allServersMap)
+        .filter(s => s.id !== formData.id)
+        .map(s => s.network?.port || 25565),
+    );
+    let candidate = 25565;
+    while (used.has(candidate) && candidate < 65535) candidate += 1;
+    return candidate;
+  }, [allServersMap, formData.id]);
+
+  const setDomainField = (key: string, value: unknown) => {
+    updateField('network.domainAccess', {
+      ...domainAccess,
+      [key]: value,
+    });
+  };
+
+  const handleTestDuckDns = async () => {
+    setTestingDuckDns(true);
+    setDuckTestResult(null);
+    setDuckTestError(null);
+    try {
+      const res = await testDuckDns({
+        domain: domainAccess.duckdnsDomain || '',
+        currentIp: domainAccess.duckdnsIp || '',
+        token: domainAccess.duckdnsToken || '',
+        port: formData.network?.port || 25565,
+        autoUpnp: domainAccess.autoUpnp ?? true,
+      });
+      const parts = [
+        `${res.fullDomain} (${res.status})`,
+        res.publicIp ? `IP ${res.publicIp}` : null,
+        res.upnpMessage,
+      ].filter(Boolean);
+      setDuckTestResult(parts.join(' · '));
+    } catch (cause) {
+      setDuckTestError(String(cause));
+    } finally {
+      setTestingDuckDns(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {showServerIcon && (
@@ -1198,6 +1745,226 @@ function NetworkTab({
           </div>
         </div>
       )}
+
+      {/* Public Domain & No-Port-Forwarding Access */}
+      <div className="space-y-3 rounded-xl border border-border-primary bg-bg-tertiary/35 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Globe className="h-4 w-4 text-accent-primary" />
+            <span className="text-sm font-semibold text-text-primary">
+              Public Domain &amp; Tunnel Access
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-text-muted">
+            No Radmin / Hamachi needed
+          </span>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          {(
+            [
+              {
+                id: 'local',
+                title: 'Local / Direct IP',
+                subtitle: 'localhost or LAN',
+                badge: null,
+              },
+              {
+                id: 'playit',
+                title: 'Playit.gg Tunnel',
+                subtitle: 'Free *.joinmc.link · Closed ports OK',
+                badge: 'NO PORTS',
+              },
+              {
+                id: 'duckdns',
+                title: 'DuckDNS Domain',
+                subtitle: 'Free *.duckdns.org + Auto-UPnP',
+                badge: 'DDNS',
+              },
+            ] as const
+          ).map(opt => {
+            const active = (domainAccess.mode || 'local') === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDomainField('mode', opt.id)}
+                className={cn(
+                  'rounded-xl border p-3 text-left transition-all',
+                  active
+                    ? 'border-accent-primary bg-accent-primary/12 shadow-sm'
+                    : 'border-border-primary bg-bg-secondary/45 hover:border-border-secondary',
+                )}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-semibold text-text-primary">{opt.title}</span>
+                  {opt.badge && (
+                    <Badge variant={active ? 'primary' : 'neutral'} size="sm" className="font-mono text-[9px]">
+                      {opt.badge}
+                    </Badge>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-text-muted">{opt.subtitle}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        {portConflictServer && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-semantic-warning/40 bg-semantic-warning/10 px-3.5 py-2.5 text-xs">
+            <span className="text-text-primary">
+              Port <code className="font-mono font-semibold">{currentPort}</code> is already used by{' '}
+              <strong>{portConflictServer.name}</strong>. To host multiple servers on one IP (Playit.gg or DuckDNS), assign each server a unique port.
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => updateField('network.port', nextFreePort)}
+            >
+              Use Free Port ({nextFreePort})
+            </Button>
+          </div>
+        )}
+
+        {domainAccess.mode === 'playit' && (
+          <div className="space-y-3 rounded-xl border border-border-primary bg-bg-secondary/50 p-3.5 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <p className="font-medium text-text-primary flex items-center gap-1.5">
+                  <Wifi className="h-3.5 w-3.5 text-accent-primary" />
+                  Works behind closed router ports &amp; CGNAT · Multi-server ready
+                </p>
+                <p className="text-text-muted leading-relaxed">
+                  Each server gets its own isolated <strong className="text-text-secondary">playit.gg</strong> tunnel agent &amp; dedicated{' '}
+                  <code className="font-mono text-text-primary">*.joinmc.link</code> domain so you can host multiple servers simultaneously (just give each server a unique port like{' '}
+                  <code className="font-mono text-text-secondary">25565</code>, <code className="font-mono text-text-secondary">25566</code> and set that local port in Playit.gg).
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                onClick={() => void openExternalUrl('https://playit.gg/')}
+              >
+                playit.gg
+              </Button>
+            </div>
+            <Input
+              label="Assigned Playit.gg Domain (optional — auto-detected on start)"
+              placeholder="e.g. cool-world.gl.joinmc.link"
+              value={domainAccess.publicAddress || ''}
+              onChange={e => setDomainField('publicAddress', e.target.value)}
+              className="font-mono"
+            />
+          </div>
+        )}
+
+        {domainAccess.mode === 'duckdns' && (
+          <div className="space-y-3 rounded-xl border border-border-primary bg-bg-secondary/50 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-semantic-warning/40 bg-semantic-warning/10 px-3 py-2.5">
+              <p className="text-[11px] text-text-primary leading-relaxed">
+                <strong>Important:</strong> DuckDNS requires an <strong>open port</strong> on your router (via Auto-UPnP or manual Port Forwarding) and a public (non-CGNAT) IP. For multiple servers on one DuckDNS domain, give each server a unique port (e.g.{' '}
+                <code className="font-mono">domain.duckdns.org:25565</code>, <code className="font-mono">:25566</code>).
+              </p>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setDomainField('mode', 'playit')}
+              >
+                Switch to Playit.gg (No Ports)
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-text-muted">
+                Bind a free <code className="font-mono text-text-primary">*.duckdns.org</code> domain to your server and auto-open the port via UPnP.
+              </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                onClick={() => void openExternalUrl('https://www.duckdns.org/')}
+              >
+                duckdns.org
+              </Button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Input
+                label="Domain *"
+                placeholder="minerlwors"
+                value={domainAccess.duckdnsDomain || ''}
+                onChange={e => setDomainField('duckdnsDomain', e.target.value)}
+                helperText={
+                  domainAccess.duckdnsDomain?.trim()
+                    ? `Address: ${domainAccess.duckdnsDomain.trim().replace(/\.duckdns\.org$/i, '')}.duckdns.org:${formData.network?.port || 25565}`
+                    : 'Your domain becomes <domain>.duckdns.org'
+                }
+                className="font-mono"
+              />
+              <Input
+                label="Current IP"
+                placeholder="185.207.139.7"
+                value={domainAccess.duckdnsIp || ''}
+                onChange={e => setDomainField('duckdnsIp', e.target.value)}
+                helperText="Copy current ip from duckdns.org (optional)"
+                className="font-mono"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Checkbox
+                checked={domainAccess.autoUpnp ?? true}
+                onChange={e => setDomainField('autoUpnp', e.target.checked)}
+                label="Auto-open port on router (UPnP)"
+                description="Automatically forwards the Minecraft port if your router supports UPnP"
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={testingDuckDns || !domainAccess.duckdnsDomain?.trim()}
+                leftIcon={
+                  testingDuckDns ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Globe className="h-3.5 w-3.5" />
+                  )
+                }
+                onClick={() => void handleTestDuckDns()}
+              >
+                {testingDuckDns ? 'Checking…' : 'Check Domain & UPnP'}
+              </Button>
+            </div>
+
+            {duckTestResult && (
+              <p className="rounded-lg border border-semantic-success/35 bg-semantic-success/10 px-3 py-2 font-mono text-[11px] text-text-primary">
+                {duckTestResult}
+              </p>
+            )}
+            {duckTestError && (
+              <p className="rounded-lg border border-semantic-error/35 bg-semantic-error/10 px-3 py-2 font-mono text-[11px] text-semantic-error">
+                {duckTestError}
+              </p>
+            )}
+            <p className="text-[11px] text-text-muted">
+              Note: If your ISP uses CGNAT or your router disables UPnP, switch to{' '}
+              <button
+                type="button"
+                onClick={() => setDomainField('mode', 'playit')}
+                className="underline text-text-primary hover:opacity-80"
+              >
+                Playit.gg Tunnel
+              </button>{' '}
+              — it works even when ports cannot be opened.
+            </p>
+          </div>
+        )}
+      </div>
       <div className="grid gap-4 md:grid-cols-3">
         <Input
           label="Port"

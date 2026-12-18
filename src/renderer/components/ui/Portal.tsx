@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useId, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'framer-motion';
 
 // ========================================
 // Portal
@@ -12,7 +13,6 @@ interface PortalProps {
 
 export function Portal({ children, containerId = 'portal-root' }: PortalProps) {
   const [container, setContainer] = useState<HTMLElement | null>(null);
-  const id = useId();
 
   useEffect(() => {
     let element = document.getElementById(containerId);
@@ -98,7 +98,7 @@ export function Modal({
     };
   }, [isOpen, closeOnEscape, onClose]);
 
-  if (!mounted || !isOpen) return null;
+  if (!mounted) return null;
 
   const sizes = {
     sm: 'max-w-sm',
@@ -110,62 +110,79 @@ export function Modal({
 
   return (
     <PortalComponent>
-      <div
-        className="fixed inset-0 z-modal flex items-center justify-center p-4 animate-fade-in"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title ? titleId : undefined}
-        aria-describedby={description ? descId : undefined}
-      >
-        {/* Overlay */}
-        <div
-          className="absolute inset-0 bg-black/60 backdrop-blur-sm animate-fade-in"
-          onClick={closeOnOverlayClick ? onClose : undefined}
-          aria-hidden="true"
-        />
+      <AnimatePresence>
+        {isOpen && (
+          <div
+            className="fixed inset-0 z-modal flex items-center justify-center p-4 sm:p-6"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={title ? titleId : undefined}
+            aria-describedby={description ? descId : undefined}
+          >
+            {/* Frosted Overlay */}
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="absolute inset-0 bg-black/55 backdrop-blur-md"
+              onClick={closeOnOverlayClick ? onClose : undefined}
+              aria-hidden="true"
+            />
 
-        {/* Modal Content */}
-        <div
-          className={cn(
-            'relative flex max-h-[calc(100dvh-2rem)] w-full flex-col overflow-hidden glass-strong rounded-2xl shadow-2xl border border-border-primary',
-            'animate-scale-in',
-            sizes[size],
-            className
-          )}
-        >
-          {(title || showCloseButton) && (
-            <div className="flex flex-shrink-0 items-start justify-between border-b border-border-primary px-4 py-3 sm:px-6 sm:py-4">
-              <div className="flex-1 pr-4">
-                {title && (
-                  <h2 id={titleId} className="text-lg font-semibold text-text-primary">
-                    {title}
-                  </h2>
-                )}
-                {description && (
-                  <p id={descId} className="text-sm text-text-muted mt-1">
-                    {description}
-                  </p>
-                )}
-              </div>
-              {showCloseButton && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={onClose}
-                  aria-label="Close"
-                  className="flex-shrink-0"
-                >
-                  <X className="w-5 h-5" />
-                </Button>
+            {/* Spatial Frosted Modal Panel */}
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 8 }}
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              className={cn(
+                'relative flex max-h-[calc(100dvh-2.5rem)] w-full flex-col overflow-hidden glass-strong rounded-2xl shadow-2xl border border-border-secondary',
+                sizes[size],
+                className
               )}
-            </div>
-          )}
+            >
+              {/* Top specular edge */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[color:var(--color-border-specular)] to-transparent"
+              />
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-            {children}
+              {(title || showCloseButton) && (
+                <div className="flex flex-shrink-0 items-start justify-between border-b border-border-primary px-6 py-4">
+                  <div className="flex-1 pr-4">
+                    {title && (
+                      <h2 id={titleId} className="text-lg font-semibold tracking-tight text-text-primary">
+                        {title}
+                      </h2>
+                    )}
+                    {description && (
+                      <p id={descId} className="mt-1 text-sm text-text-muted">
+                        {description}
+                      </p>
+                    )}
+                  </div>
+                  {showCloseButton && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={onClose}
+                      aria-label="Close"
+                      className="h-9 w-9 flex-shrink-0 rounded-lg"
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-6">
+                {children}
+              </div>
+            </motion.div>
           </div>
-        </div>
-      </div>
+        )}
+      </AnimatePresence>
     </PortalComponent>
   );
 }
@@ -174,7 +191,7 @@ export namespace Modal {
   export function Footer({ children, className }: { children: ReactNode; className?: string }) {
     return (
       <div className={cn(
-        'sticky bottom-0 z-10 flex justify-end gap-3 border-t border-border-primary bg-bg-secondary/95 py-4 backdrop-blur-xl',
+        'sticky bottom-0 z-10 flex justify-end gap-3 border-t border-border-primary bg-bg-secondary/85 px-6 py-4 backdrop-blur-xl',
         className
       )}>
         {children}
@@ -187,7 +204,7 @@ export namespace Modal {
 // Confirm Dialog
 // ========================================
 
-import { AlertTriangle, CheckCircle, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle } from 'lucide-react';
 
 interface ConfirmDialogProps {
   isOpen: boolean;

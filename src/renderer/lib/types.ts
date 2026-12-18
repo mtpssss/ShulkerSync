@@ -77,6 +77,83 @@ export interface GithubRepository {
   permission: string;
 }
 
+export type AuthMode = 'github' | 'guest' | null;
+
+export interface ServerAclPermissions {
+  canStartStop: boolean;
+  canSyncWorld: boolean;
+  canEditConfigMods: boolean;
+  canViewLogs: boolean;
+}
+
+export interface UserSocialProfile {
+  login: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  discordTag?: string | null;
+  telegramTag?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface FriendRecord {
+  username: string;
+  avatarUrl: string;
+  htmlUrl: string;
+  discordTag?: string | null;
+  telegramTag?: string | null;
+  addedAt: string;
+  status?: 'pending' | 'accepted' | string | null;
+  serverPermissions: Record<string, ServerAclPermissions>;
+}
+
+export interface SharedServerRecord {
+  serverId: string;
+  serverName: string;
+  owner: string;
+  repositoryFullName: string;
+  minecraftVersion: string;
+  loader: string;
+  permissions: ServerAclPermissions;
+  updatedAt: string;
+}
+
+export interface StorageRepoInitResult {
+  repository: GithubRepository;
+  profile: UserSocialProfile;
+  friends: FriendRecord[];
+  initializedFiles: string[];
+}
+
+export interface AclUpdateResult {
+  collaboratorAction: string;
+  aclWritten: boolean;
+  repositoryFullName: string;
+}
+
+export interface DiscordRpcStatus {
+  enabled: boolean;
+  connected: boolean;
+  clientId: string;
+  discordUsername?: string | null;
+  activeServer?: string | null;
+  details?: string | null;
+  state?: string | null;
+  lastError?: string | null;
+}
+
+export interface SystemMemoryInfo {
+  totalMb: number;
+  availableMb: number;
+  usedMb?: number;
+  totalGb: number;
+  recommendedMaxGb: number;
+  hostname?: string;
+  osName?: string;
+  cpuBrand?: string;
+  cpuCores?: number;
+  cpuUsagePct?: number;
+}
+
 export interface GitFileStatus {
   path: string;
   status: string;
@@ -198,6 +275,28 @@ export interface RCONConfig {
   timeout: number;
 }
 
+export type DomainAccessMode = 'local' | 'playit' | 'duckdns';
+
+export interface DomainAccessConfig {
+  mode: DomainAccessMode;
+  duckdnsDomain?: string;
+  duckdnsIp?: string;
+  duckdnsToken?: string;
+  autoUpnp?: boolean;
+  publicAddress?: string;
+}
+
+export interface ServerTunnelStatus {
+  serverId: string;
+  mode: DomainAccessMode;
+  running: boolean;
+  publicAddress?: string | null;
+  claimUrl?: string | null;
+  upnpMapped?: boolean;
+  lastMessage?: string | null;
+  lastError?: string | null;
+}
+
 export interface ServerNetwork {
   port: number;
   queryPort?: number;
@@ -211,6 +310,7 @@ export interface ServerNetwork {
   allowFlight: boolean;
   viewDistance: number;
   simulationDistance: number;
+  domainAccess?: DomainAccessConfig;
 }
 
 // ========================================
@@ -242,6 +342,9 @@ export interface ServerConfig {
   updatedAt: Date;
   tags: string[];
   favorite: boolean;
+  sharedOwner?: string;
+  sharedRepository?: string;
+  aclPermissions?: ServerAclPermissions;
 }
 
 export interface JavaConfig {
@@ -336,12 +439,81 @@ export interface ServerStatus {
   startTime?: Date;
   metrics?: ServerMetrics;
   players: PlayerInfo[];
+  playersOnline?: number;
+  maxPlayers?: number;
+  memoryUsageMb?: number;
+  cpuUsage?: number;
+  uptimeSecs?: number;
+  tps?: number;
   lastSync?: Date;
   syncStatus: SyncStatus;
   syncError?: string;
   lastBackup?: Date;
   nextScheduledBackup?: Date;
   error?: string;
+  lastExitCode?: number | null;
+  crashReason?: string | null;
+  crashDetails?: string[] | null;
+}
+
+export interface InventorySlotItem {
+  slot: number;
+  id: string;
+  displayName: string;
+  count: number;
+}
+
+export interface ServerPlayerRecord {
+  username: string;
+  uuid?: string | null;
+  online: boolean;
+  isOp: boolean;
+  isBanned: boolean;
+  banReason?: string | null;
+  health?: number | null;
+  maxHealth: number;
+  food?: number | null;
+  xpLevel?: number | null;
+  gamemode?: string | null;
+  lastSeen?: string | null;
+  inventory: InventorySlotItem[];
+}
+
+export interface ServerFileEntry {
+  name: string;
+  relativePath: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt?: string | null;
+}
+
+export interface ModpackDiskModEntry {
+  fileName: string;
+  baseFileName: string;
+  enabled: boolean;
+  size: number;
+  projectId?: string | null;
+  title: string;
+  versionNumber: string;
+  loader: string;
+  serverSide: string;
+  onDisk: boolean;
+}
+
+export interface GithubDeviceFlowStart {
+  clientId: string;
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface GithubDevicePollResult {
+  status: 'pending' | 'slow_down' | 'expired' | 'denied' | 'authorized' | string;
+  user?: GithubUser | null;
+  interval?: number | null;
+  message?: string | null;
 }
 
 export interface LogEntry {
@@ -372,6 +544,7 @@ export interface Notification {
   title: string;
   message?: string;
   duration?: number;
+  read?: boolean;
   action?: {
     label: string;
     onClick: () => void;
@@ -635,6 +808,14 @@ export const DEFAULT_NETWORK_CONFIG: ServerNetwork = {
   allowFlight: false,
   viewDistance: 10,
   simulationDistance: 10,
+  domainAccess: {
+    mode: 'local',
+    duckdnsDomain: '',
+    duckdnsIp: '',
+    duckdnsToken: '',
+    autoUpnp: true,
+    publicAddress: '',
+  },
 };
 
 export const DEFAULT_JAVA_CONFIG: JavaConfig = {
@@ -656,7 +837,15 @@ export const MINECRAFT_VERSIONS = [
   '1.12.2',
 ];
 
-export const JAVA_VERSIONS = ['21', '17', '16', '11', '8'];
+export const JAVA_VERSIONS = ['25', '21', '17', '11', '8'];
+
+export const JAVA_VERSION_INFO: Record<string, { label: string; mcRange: string }> = {
+  '25': { label: 'Java 25 LTS', mcRange: 'MC 26.1+ (Latest)' },
+  '21': { label: 'Java 21 LTS', mcRange: 'MC 1.20.5–1.21.x' },
+  '17': { label: 'Java 17 LTS', mcRange: 'MC 1.17–1.20.4' },
+  '11': { label: 'Java 11 LTS', mcRange: 'Legacy 1.16 / Tools' },
+  '8': { label: 'Java 8 LTS', mcRange: 'MC 1.7.10–1.16.5' },
+};
 
 export const SERVER_TYPE_JAVA_REQUIREMENTS: Record<ServerType, string> = {
   vanilla: '17',

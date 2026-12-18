@@ -216,8 +216,10 @@ export function sortBy<T>(array: T[], key: keyof T | ((item: T) => unknown), dir
   return [...array].sort((a, b) => {
     const aVal = typeof key === 'function' ? key(a) : a[key];
     const bVal = typeof key === 'function' ? key(b) : b[key];
-    if (aVal < bVal) return direction === 'asc' ? -1 : 1;
-    if (aVal > bVal) return direction === 'asc' ? 1 : -1;
+    const aStr = String(aVal);
+    const bStr = String(bVal);
+    if (aStr < bStr) return direction === 'asc' ? -1 : 1;
+    if (aStr > bStr) return direction === 'asc' ? 1 : -1;
     return 0;
   });
 }

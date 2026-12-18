@@ -62,6 +62,7 @@ interface StatusBadgeProps {
   syncStatus?: SyncStatus;
   size?: 'sm' | 'md';
   showLabel?: boolean;
+  className?: string;
 }
 
 const STATE_CONFIG: Record<ServerState, { label: string; color: string; bg: string; icon: React.ReactNode }> = {
@@ -84,14 +85,14 @@ const SYNC_CONFIG: Record<SyncStatus, { label: string; color: string; bg: string
   conflict: { label: 'Conflict', color: 'text-semantic-warning', bg: 'bg-semantic-warning/10' },
 };
 
-export function StatusBadge({ state, syncStatus, size = 'md', showLabel = true }: StatusBadgeProps) {
+export function StatusBadge({ state, syncStatus, size = 'md', showLabel = true, className }: StatusBadgeProps) {
   const sizes = {
     sm: 'px-2 py-0.5 text-xs gap-1',
     md: 'px-2.5 py-0.5 text-xs gap-1.5',
   };
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div className={cn('flex items-center gap-1.5', className)}>
       {state && (
         <span className={cn(
           'inline-flex items-center font-medium rounded-full border',

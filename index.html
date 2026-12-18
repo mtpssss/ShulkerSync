@@ -3,10 +3,29 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
     <title>ShulkerSync</title>
     <meta name="description" content="ShulkerSync Minecraft server management with Git synchronization" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('shulkersync-ui-v2');
+          var mode = 'system';
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            var savedMode = parsed && parsed.state && parsed.state.theme && parsed.state.theme.mode;
+            if (savedMode === 'dark' || savedMode === 'light' || savedMode === 'system') {
+              mode = savedMode;
+            }
+          }
+          var isDark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
