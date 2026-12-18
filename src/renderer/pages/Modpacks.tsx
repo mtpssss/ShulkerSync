@@ -53,6 +53,7 @@ import { AsciiEmptyState } from '../components/ui/MinecraftArt';
 import { CoreVersionSelector, MODDED_LOADERS } from '../components/minecraft/CoreVersionSelector';
 import { ModrinthModPicker } from '../components/minecraft/ModrinthModPicker';
 import { useToast } from '../components/ui/Toast';
+import { useT } from '../lib/i18n';
 import { useGithubAccountStore, useServersStore } from '../lib/store';
 import {
   applyModpackToServer,
@@ -519,6 +520,7 @@ export function ModpacksPage() {
   const [error, setError] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const { authMode, repository } = useGithubAccountStore();
+  const { t } = useT();
   const { addToast } = useToast();
 
   useEffect(() => {
@@ -941,12 +943,12 @@ export function ModpacksPage() {
           <div className="mb-2 flex items-center gap-2 text-text-secondary">
             <Layers className="h-5 w-5 text-text-primary" />
             <span className="font-mono text-xs uppercase tracking-wider">
-              Modrinth Collection Builder
+              {t('modpacks.tag')}
             </span>
           </div>
-          <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">Modpacks</h1>
+          <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">{t('modpacks.title')}</h1>
           <p className="mt-1 max-w-2xl text-sm text-text-muted">
-            Create isolated mod collections, browse Modrinth with filters &amp; screenshots, resolve dependencies, and toggle JARs in place.
+            {t('modpacks.subtitle')}
           </p>
         </div>
 
@@ -972,7 +974,7 @@ export function ModpacksPage() {
             }
             onClick={() => importInputRef.current?.click()}
           >
-            {importing ? 'Importing…' : 'Import Modpack'}
+            {importing ? t('modpacks.importing') : t('modpacks.import')}
           </Button>
           <span className="rounded-xl border border-border-primary bg-bg-tertiary/55 px-3 py-2">
             <RollingNumber value={packs.length} /> packs ·{' '}
@@ -1269,7 +1271,7 @@ export function ModpacksPage() {
       <section className="min-w-0 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <h2 className="text-lg font-semibold text-text-primary">Saved Modpacks</h2>
+            <h2 className="text-lg font-semibold text-text-primary">{t('modpacks.saved')}</h2>
             {loadingPacks && <Loader2 className="h-4 w-4 animate-spin text-text-muted" />}
           </div>
 

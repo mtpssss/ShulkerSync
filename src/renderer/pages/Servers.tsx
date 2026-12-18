@@ -1184,7 +1184,7 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
   }, []);
 
   useEffect(() => {
-    if (!open || initialData || serverDirTouched) return;
+    if (!open || initialData || serverDirTouched || !isTauri()) return;
     let active = true;
     const serverName = formData.name?.trim() || 'My Server';
     suggestServerDirectory(serverName)

@@ -53,6 +53,7 @@ import {
   useServersStore,
 } from '../lib/store';
 import { SYNC_BASELINE_KEY, runCloudSync } from '../lib/cloudSync';
+import { useT } from '../lib/i18n';
 import { useToast } from '../components/ui/Toast';
 import {
   checkAppUpdate,
@@ -115,13 +116,14 @@ export function SettingsPage() {
   const [javaPath, setJavaPath] = useState('');
   const [detectingJava, setDetectingJava] = useState(false);
 
+  const { t } = useT();
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Monitor }> = [
-    { id: 'general', label: 'General', icon: Monitor },
-    { id: 'appearance', label: 'Appearance', icon: Palette },
-    { id: 'java', label: 'Java', icon: Download },
-    { id: 'account', label: 'Profile & Account', icon: Github },
-    { id: 'advanced', label: 'Advanced', icon: Settings },
-    { id: 'about', label: 'About', icon: Info },
+    { id: 'general', label: t('settings.tab.general'), icon: Monitor },
+    { id: 'appearance', label: t('settings.tab.appearance'), icon: Palette },
+    { id: 'java', label: t('settings.tab.java'), icon: Download },
+    { id: 'account', label: t('settings.tab.account'), icon: Github },
+    { id: 'advanced', label: t('settings.tab.advanced'), icon: Settings },
+    { id: 'about', label: t('settings.tab.about'), icon: Info },
   ];
 
   useEffect(() => {
@@ -201,10 +203,10 @@ export function SettingsPage() {
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6 animate-in">
       <div>
-        <div className="font-mono text-xs text-accent-primary">SYSTEM // PREFERENCES</div>
-        <h1 className="mt-1 text-2xl font-bold tracking-tight text-text-primary">Settings</h1>
+        <div className="font-mono text-xs text-accent-primary">{t('settings.tag')}</div>
+        <h1 className="mt-1 text-2xl font-bold tracking-tight text-text-primary">{t('settings.title')}</h1>
         <p className="mt-0.5 text-sm text-text-muted">
-          Configure appearance, Java runtimes, GitHub vault, Discord RPC, and local preferences.
+          {t('settings.subtitle')}
         </p>
       </div>
 
@@ -1021,6 +1023,7 @@ function AccountTab() {
 
 function GeneralTab() {
   const { preferences, setPreference } = useAppPreferencesStore();
+  const { t, lang, setLang } = useT();
   const { addToast } = useToast();
 
   const handleClearCache = () => {
@@ -1032,7 +1035,53 @@ function GeneralTab() {
     <div className="space-y-5">
       <Card padding="none">
         <div className="border-b border-border-primary px-5 py-4">
-          <h2 className="text-base font-semibold text-text-primary">Startup &amp; Behavior</h2>
+          <h2 className="text-base font-semibold text-text-primary">{t('settings.language.title')}</h2>
+          <p className="mt-0.5 text-xs text-text-muted">{t('settings.language.subtitle')}</p>
+        </div>
+        <div className="grid gap-3 p-5 sm:grid-cols-2">
+          {(
+            [
+              { id: 'en', label: 'English', native: 'English (US)' },
+              { id: 'ru', label: 'Русский', native: 'Русский (RU)' },
+            ] as const
+          ).map(item => {
+            const active = lang === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setLang(item.id);
+                  addToast({
+                    type: 'success',
+                    title: item.id === 'ru' ? 'Язык переключён на Русский' : 'Language switched to English',
+                  });
+                }}
+                className={cn(
+                  'flex items-center justify-between rounded-xl border px-4 py-3 text-left transition-all',
+                  active
+                    ? 'border-accent-primary bg-accent-primary/12 shadow-sm'
+                    : 'border-border-primary bg-bg-tertiary/40 hover:border-border-secondary',
+                )}
+              >
+                <div>
+                  <p className="text-sm font-semibold text-text-primary">{item.label}</p>
+                  <p className="font-mono text-[11px] text-text-muted">{item.native}</p>
+                </div>
+                {active && (
+                  <Badge variant="primary" size="sm" className="font-mono text-[10px]">
+                    ACTIVE
+                  </Badge>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </Card>
+
+      <Card padding="none">
+        <div className="border-b border-border-primary px-5 py-4">
+          <h2 className="text-base font-semibold text-text-primary">{t('settings.startup.title')}</h2>
         </div>
         <div className="space-y-4 p-5">
           <SettingToggleRow

@@ -53,18 +53,25 @@ import {
   type AppUpdateProgress,
 } from '../../lib/minecraftApi';
 import { useGithubAccountStore, useServersStore, useUIStore } from '../../lib/store';
+import { useT, type TranslationKey } from '../../lib/i18n';
 
-const NAV_ITEMS = [
-  { path: '/', label: 'Dashboard', icon: LayoutDashboard, badge: null, cloudOnly: false },
-  { path: '/servers', label: 'Servers', icon: Server, badge: 'servers', cloudOnly: false },
-  { path: '/modpacks', label: 'Modpacks', icon: PackagePlus, badge: null, cloudOnly: false },
-  { path: '/friends', label: 'Friends & ACL', icon: Users, badge: 'friends', cloudOnly: true },
-  { path: '/console', label: 'Console', icon: Terminal, badge: null, cloudOnly: false },
-  { path: '/logs', label: 'Logs', icon: FileText, badge: null, cloudOnly: false },
-  { path: '/sync', label: 'Git Sync', icon: GitBranch, badge: null, cloudOnly: true },
-  { path: '/backups', label: 'Backups', icon: Database, badge: null, cloudOnly: false },
-  { path: '/settings', label: 'Settings', icon: Settings, badge: null, cloudOnly: false },
-] as const;
+const NAV_ITEMS: ReadonlyArray<{
+  path: string;
+  labelKey: TranslationKey;
+  icon: typeof LayoutDashboard;
+  badge: 'servers' | 'friends' | null;
+  cloudOnly: boolean;
+}> = [
+  { path: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard, badge: null, cloudOnly: false },
+  { path: '/servers', labelKey: 'nav.servers', icon: Server, badge: 'servers', cloudOnly: false },
+  { path: '/modpacks', labelKey: 'nav.modpacks', icon: PackagePlus, badge: null, cloudOnly: false },
+  { path: '/friends', labelKey: 'nav.friends', icon: Users, badge: 'friends', cloudOnly: true },
+  { path: '/console', labelKey: 'nav.console', icon: Terminal, badge: null, cloudOnly: false },
+  { path: '/logs', labelKey: 'nav.logs', icon: FileText, badge: null, cloudOnly: false },
+  { path: '/sync', labelKey: 'nav.sync', icon: GitBranch, badge: null, cloudOnly: true },
+  { path: '/backups', labelKey: 'nav.backups', icon: Database, badge: null, cloudOnly: false },
+  { path: '/settings', labelKey: 'nav.settings', icon: Settings, badge: null, cloudOnly: false },
+];
 
 function describeCurrentSection(pathname: string): string {
   if (pathname === '/') return 'Viewing Workspace Dashboard';
@@ -83,6 +90,7 @@ function describeCurrentSection(pathname: string): string {
 export function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { t } = useT();
   const { sidebar, setSidebarCollapsed } = useUIStore();
   const { servers, statuses } = useServersStore();
   const {
@@ -126,7 +134,7 @@ export function Sidebar() {
 
   const filteredNav = searchQuery.trim()
     ? NAV_ITEMS.filter(item =>
-        item.label.toLowerCase().includes(searchQuery.trim().toLowerCase()),
+        t(item.labelKey).toLowerCase().includes(searchQuery.trim().toLowerCase()),
       )
     : NAV_ITEMS;
 
@@ -195,7 +203,7 @@ export function Sidebar() {
         {!effectiveCollapsed && (
           <div className="border-b border-border-primary px-3.5 py-3">
             <Input
-              placeholder="Filter views…"
+              placeholder={t('nav.search')}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               leftIcon={<Search className="h-4 w-4" />}
@@ -244,11 +252,11 @@ export function Sidebar() {
                     : 'text-text-secondary hover:bg-bg-tertiary/65 hover:text-text-primary',
                   item.cloudOnly && isGuest && !isActive && 'opacity-65',
                 )}
-                title={effectiveCollapsed ? item.label : undefined}
+                title={effectiveCollapsed ? t(item.labelKey) : undefined}
                 aria-current={isActive ? 'page' : undefined}
               >
                 <item.icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                {!effectiveCollapsed && <span className="truncate">{item.label}</span>}
+                {!effectiveCollapsed && <span className="truncate">{t(item.labelKey)}</span>}
                 {!effectiveCollapsed && countValue !== null && (
                   <span
                     className={cn(
@@ -329,6 +337,7 @@ export function Sidebar() {
 
 export function MobileNav() {
   const location = useLocation();
+  const { t } = useT();
 
   return (
     <div className="glass-strong fixed bottom-0 left-0 right-0 z-40 border-t border-border-primary lg:hidden">
@@ -354,7 +363,7 @@ export function MobileNav() {
               aria-current={isActive ? 'page' : undefined}
             >
               <item.icon className="h-5 w-5" aria-hidden="true" />
-              <span className="text-[11px]">{item.label}</span>
+              <span className="text-[11px]">{t(item.labelKey)}</span>
             </NavLink>
           );
         })}

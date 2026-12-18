@@ -685,6 +685,7 @@ export interface AppPreferences {
   compressBackups: boolean;
   debugLogging: boolean;
   showDevtools: boolean;
+  language: 'en' | 'ru';
 }
 
 const DEFAULT_APP_PREFERENCES: AppPreferences = {
@@ -700,6 +701,7 @@ const DEFAULT_APP_PREFERENCES: AppPreferences = {
   compressBackups: true,
   debugLogging: false,
   showDevtools: false,
+  language: 'en',
 };
 
 interface AppPreferencesState {
