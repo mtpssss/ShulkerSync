@@ -796,8 +796,16 @@ impl GitManager {
             "versions/",
             "cache/",
             "bundler/",
+            "logs/",
+            "crash-reports/",
+            "backups/",
+            "webcache2/",
+            "*.log",
+            "*.log.gz",
             ".shulkersync.pid",
+            "server.pid",
             "session.lock",
+            "**/session.lock",
         ];
 
         let mut appended = false;
@@ -1341,7 +1349,37 @@ impl ServerManager {
             format!("-Xms{}", mem_min),
             format!("-Xmx{}", mem_max),
         ];
-        args.extend(config.jvm_args.clone());
+        if config.jvm_args.is_empty() {
+            // Apply modern G1GC (Aikar-tuned) flags automatically so Minecraft servers don't lag on GC pauses
+            let max_mb = server_extras::parse_memory_mb(&mem_max).unwrap_or(2048);
+            let (new_size, max_new_size, region_size, reserve, ihoc) = if max_mb >= 12288 {
+                ("40", "50", "16M", "15", "20")
+            } else {
+                ("30", "40", "8M", "20", "15")
+            };
+            args.extend([
+                "-XX:+UseG1GC".to_string(),
+                "-XX:+ParallelRefProcEnabled".to_string(),
+                "-XX:MaxGCPauseMillis=200".to_string(),
+                "-XX:+UnlockExperimentalVMOptions".to_string(),
+                "-XX:+DisableExplicitGC".to_string(),
+                "-XX:+AlwaysPreTouch".to_string(),
+                format!("-XX:G1NewSizePercent={}", new_size),
+                format!("-XX:G1MaxNewSizePercent={}", max_new_size),
+                format!("-XX:G1HeapRegionSize={}", region_size),
+                format!("-XX:G1ReservePercent={}", reserve),
+                "-XX:G1HeapWastePercent=5".to_string(),
+                "-XX:G1MixedGCCountTarget=4".to_string(),
+                format!("-XX:InitiatingHeapOccupancyPercent={}", ihoc),
+                "-XX:G1MixedGCLiveThresholdPercent=90".to_string(),
+                "-XX:G1RSetUpdatingPauseTimePercent=5".to_string(),
+                "-XX:SurvivorRatio=32".to_string(),
+                "-XX:+PerfDisableSharedMem".to_string(),
+                "-XX:MaxTenuringThreshold=1".to_string(),
+            ]);
+        } else {
+            args.extend(config.jvm_args.clone());
+        }
         if config.server_launch_args.is_empty() {
             args.extend(["-jar".to_string(), config.server_jar.clone()]);
         } else {
@@ -1418,18 +1456,8 @@ impl ServerManager {
 
         let is_guest = *state.guest_mode.lock().unwrap();
         if !is_guest && config.git_auto_sync && config.git_repo_url.is_some() {
-            GitSync::start_auto_sync(app.clone(), state.clone(), server_id.clone(), config.git_sync_interval_secs).await;
-        }
-
-        if let Err(error) =
-            Self::start_file_watcher(app.clone(), state.clone(), server_id.clone()).await
-        {
-            Self::emit_log(
-                &app,
-                &server_id,
-                LogLevel::Error,
-                &format!("Failed to start directory watcher: {}", error),
-            );
+            // Only periodic auto-sync with safe interval; never run live recursive file-watcher git commits while MC writes chunks
+            GitSync::start_auto_sync(app.clone(), state.clone(), server_id.clone(), config.git_sync_interval_secs.max(300)).await;
         }
         Self::start_metrics_collector(app.clone(), state.clone(), server_id.clone()).await;
 
@@ -1770,6 +1798,7 @@ impl ServerManager {
                             }
                         }
                         state.discord_rpc.clear_for_server(&server_id);
+                        state.tunnel_manager.stop_tunnel(Some(&app), &server_id).await;
                         let state_name = if is_crash { "error" } else { "stopped" };
                         let _ = app.emit("server-state", serde_json::json!({
                             "serverId": server_id,
@@ -1798,6 +1827,34 @@ impl ServerManager {
                             if exit_status.success() { LogLevel::Info } else { LogLevel::Error },
                             &format!("Server process exited with status {}", exit_status),
                         );
+
+                        // Also auto-sync on clean in-game `/stop` shutdown
+                        let is_guest = *state.guest_mode.lock().unwrap();
+                        if !is_crash && !is_guest {
+                            if let Some(cfg_sync) = cfg {
+                                let has_repo = cfg_sync
+                                    .git_repo_url
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .map(|u| !u.is_empty())
+                                    .unwrap_or(false);
+                                if cfg_sync.git_sync_on_stop && has_repo {
+                                    let app_bg = app.clone();
+                                    let state_bg = state.clone();
+                                    let sid_bg = server_id.clone();
+                                    tokio::spawn(async move {
+                                        let _ = GitSync::sync_after_stop_inner(&app_bg, &state_bg, &cfg_sync).await.map_err(|e| {
+                                            ServerManager::emit_log(
+                                                &app_bg,
+                                                &sid_bg,
+                                                LogLevel::Error,
+                                                &format!("Post-stop sync failed: {}", e),
+                                            );
+                                        });
+                                    });
+                                }
+                            }
+                        }
                         break;
                     }
                     Ok(None) => {}
@@ -1905,12 +1962,13 @@ impl ServerManager {
         let processes = state.processes.clone();
         let server_id_clone = server_id.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
-            
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             loop {
                 interval.tick().await;
-                
+
                 let pid = {
                     let procs = processes.lock().await;
                     procs.get(&server_id_clone).and_then(|c| c.id())
@@ -1928,13 +1986,19 @@ impl ServerManager {
                 }
             }
         });
+
+        let mut handles = state.metrics_handles.lock().unwrap();
+        if let Some(old) = handles.insert(server_id, handle) {
+            old.abort();
+        }
     }
 
     async fn collect_metrics(pid: u32) -> Result<serde_json::Value> {
         let metrics = tokio::task::spawn_blocking(move || {
             let mut sys = System::new();
             let target_pid = Pid::from_u32(pid);
-            sys.refresh_processes();
+            // Refresh ONLY the target server PID instead of enumerating every process on Windows
+            sys.refresh_process(target_pid);
             sys.refresh_memory();
             let total_mem = sys.total_memory();
             if let Some(proc_info) = sys.process(target_pid) {
@@ -2129,6 +2193,24 @@ impl GitSync {
         }
     }
 
+    /// Ensures every server in a shared storage repository gets its own isolated branch (`server/<id>`)
+    /// so multiple servers never overwrite each other on `main` or rename one another via foreign manifests.
+    pub fn effective_branch(server_id: &str, configured_branch: &str) -> String {
+        let trimmed = configured_branch.trim();
+        let is_default_shared = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("main")
+            || trimmed.eq_ignore_ascii_case("master");
+        if is_default_shared {
+            let safe_id: String = server_id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                .collect();
+            format!("server/{}", safe_id.trim_matches('-'))
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub async fn sync_before_start(
         app: &AppHandle,
         state: &State<'_, AppState>,
@@ -2137,6 +2219,7 @@ impl GitSync {
         Self::set_sync_status(state, &config.id, SyncStatus::Syncing).await;
 
         let config_clone = config.clone();
+        let effective_branch = Self::effective_branch(&config.id, &config.git_branch);
         let credentials = Self::resolve_credentials(state, config);
 
         let result = tokio::task::spawn_blocking(move || -> Result<String> {
@@ -2144,10 +2227,10 @@ impl GitSync {
             let repo = GitManager::ensure_repo(
                 &repo_path,
                 config_clone.git_repo_url.as_deref(),
-                &config_clone.git_branch,
+                &effective_branch,
                 &config_clone.git_ignored_paths,
             )?;
-            GitManager::pull(&repo, credentials.as_ref(), &config_clone.git_branch)
+            GitManager::pull(&repo, credentials.as_ref(), &effective_branch)
         })
         .await
         .map_err(|e| anyhow::anyhow!("Sync task failed: {}", e))?;
@@ -2179,6 +2262,7 @@ impl GitSync {
         Self::set_sync_status(state, &config.id, SyncStatus::Syncing).await;
 
         let config_clone = config.clone();
+        let effective_branch = Self::effective_branch(&config.id, &config.git_branch);
         let live_names = Self::collect_live_player_names(state, &config.id);
         let credentials = Self::resolve_credentials(state, config);
         let message = format!("Auto-sync: Server stopped at {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
@@ -2189,10 +2273,10 @@ impl GitSync {
             let repo = GitManager::ensure_repo(
                 &repo_path,
                 config_clone.git_repo_url.as_deref(),
-                &config_clone.git_branch,
+                &effective_branch,
                 &config_clone.git_ignored_paths,
             )?;
-            GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &message)
+            GitManager::push(&repo, credentials.as_ref(), &effective_branch, &message)
         })
         .await
         .map_err(|e| anyhow::anyhow!("Sync task failed: {}", e))?;
@@ -2229,8 +2313,11 @@ impl GitSync {
         let state_clone = state.inner().clone();
         let server_id_clone = server_id.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick so we don't git-push right as the server finishes starting
+            interval.tick().await;
             
             loop {
                 interval.tick().await;
@@ -2256,6 +2343,11 @@ impl GitSync {
                 let _ = Self::auto_sync(&app_clone, &state_clone, &server_id_clone).await;
             }
         });
+
+        let mut handles = state.sync_handles.lock().unwrap();
+        if let Some(old) = handles.insert(server_id, handle) {
+            old.abort();
+        }
     }
 
     pub async fn auto_sync(
@@ -2272,6 +2364,7 @@ impl GitSync {
         if config.git_repo_url.is_none() { return Ok(()); }
 
         let credentials = Self::resolve_credentials(state, &config);
+        let effective_branch = Self::effective_branch(&config.id, &config.git_branch);
         let config_clone = config.clone();
         let message = format!("Auto-sync: Changes at {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
 
@@ -2280,13 +2373,13 @@ impl GitSync {
             let repo = GitManager::ensure_repo(
                 &repo_path,
                 config_clone.git_repo_url.as_deref(),
-                &config_clone.git_branch,
+                &effective_branch,
                 &config_clone.git_ignored_paths,
             )?;
             if !GitManager::has_changes(&repo)? {
                 return Ok(None);
             }
-            let msg = GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &message)?;
+            let msg = GitManager::push(&repo, credentials.as_ref(), &effective_branch, &message)?;
             Ok(Some(msg))
         })
         .await
@@ -2325,6 +2418,7 @@ impl GitSync {
         Self::set_sync_status(&state, &server_id, SyncStatus::Syncing).await;
         let credentials = Self::resolve_credentials(&state, &config);
         let live_names = Self::collect_live_player_names(&state, &server_id);
+        let effective_branch = Self::effective_branch(&config.id, &config.git_branch);
         let config_clone = config.clone();
         let commit_msg = format!("Manual push: {}", Local::now().format("%Y-%m-%d %H:%M:%S"));
         let is_pull = matches!(direction, SyncDirection::Pull);
@@ -2334,17 +2428,17 @@ impl GitSync {
             let repo = GitManager::ensure_repo(
                 &repo_path,
                 config_clone.git_repo_url.as_deref(),
-                &config_clone.git_branch,
+                &effective_branch,
                 &config_clone.git_ignored_paths,
             )?;
 
             match direction {
                 SyncDirection::Pull => {
-                    GitManager::pull(&repo, credentials.as_ref(), &config_clone.git_branch)
+                    GitManager::pull(&repo, credentials.as_ref(), &effective_branch)
                 }
                 SyncDirection::Push => {
                     let _ = server_extras::write_server_manifest(&repo_path, &config_clone, &live_names);
-                    GitManager::push(&repo, credentials.as_ref(), &config_clone.git_branch, &commit_msg)
+                    GitManager::push(&repo, credentials.as_ref(), &effective_branch, &commit_msg)
                 }
             }
         })
@@ -2387,12 +2481,13 @@ impl GitSync {
         };
 
         let Some(config) = config else { return Err(anyhow::anyhow!("Server not found")) };
+        let effective_branch = Self::effective_branch(&config.id, &config.git_branch);
         tokio::task::spawn_blocking(move || -> Result<Vec<GitFileStatus>> {
             let repo_path = PathBuf::from(&config.server_dir);
             let repo = GitManager::ensure_repo(
                 &repo_path,
                 config.git_repo_url.as_deref(),
-                &config.git_branch,
+                &effective_branch,
                 &config.git_ignored_paths,
             )?;
             GitManager::get_status(&repo)
@@ -3815,8 +3910,78 @@ async fn github_sync_app_data_cmd(
                 .map(serde_json::from_str::<serde_json::Value>)
                 .transpose()
                 .map_err(|error| format!("The local sync baseline is invalid: {}", error))?;
+
+            let merge_snapshots = |remote_val: &serde_json::Value, local_val: &serde_json::Value| -> serde_json::Value {
+                let mut merged = local_val.clone();
+                if let Some(merged_obj) = merged.as_object_mut() {
+                    // Union-merge `servers` by `id` (keep newer `updatedAt`, never drop servers!)
+                    let mut by_id: std::collections::HashMap<String, serde_json::Value> =
+                        std::collections::HashMap::new();
+                    let mut order: Vec<String> = Vec::new();
+                    for source in [remote_val, local_val] {
+                        if let Some(arr) = source.get("servers").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                                    if let Some(existing) = by_id.get(id) {
+                                        let ex_ts = existing.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+                                        let new_ts = item.get("updatedAt").and_then(|v| v.as_str()).unwrap_or("");
+                                        if new_ts >= ex_ts {
+                                            by_id.insert(id.to_string(), item.clone());
+                                        }
+                                    } else {
+                                        order.push(id.to_string());
+                                        by_id.insert(id.to_string(), item.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let merged_servers: Vec<serde_json::Value> = order
+                        .into_iter()
+                        .filter_map(|id| by_id.remove(&id))
+                        .collect();
+                    merged_obj.insert("servers".to_string(), serde_json::Value::Array(merged_servers));
+
+                    // Union-merge `modpacks` by `id`
+                    let mut mp_by_id: std::collections::HashMap<String, serde_json::Value> =
+                        std::collections::HashMap::new();
+                    let mut mp_order: Vec<String> = Vec::new();
+                    for source in [remote_val, local_val] {
+                        if let Some(arr) = source.get("modpacks").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                                    if !mp_by_id.contains_key(id) {
+                                        mp_order.push(id.to_string());
+                                    }
+                                    mp_by_id.insert(id.to_string(), item.clone());
+                                }
+                            }
+                        }
+                    }
+                    let merged_mps: Vec<serde_json::Value> = mp_order
+                        .into_iter()
+                        .filter_map(|id| mp_by_id.remove(&id))
+                        .collect();
+                    merged_obj.insert("modpacks".to_string(), serde_json::Value::Array(merged_mps));
+                }
+                merged
+            };
+
             let Some(baseline) = baseline else {
-                return Err("This repository already contains data. Choose Pull to download it or Push to replace it.".to_string());
+                // First sync on a new device or cleared baseline: smartly union-merge so no servers are lost
+                let merged = merge_snapshots(&remote_data, &payload);
+                if merged != remote_data {
+                    github_write_sync_file(
+                        &client,
+                        &token,
+                        owner,
+                        repository,
+                        &details.default_branch,
+                        &merged,
+                        Some(&sha),
+                    ).await?;
+                }
+                return Ok(GithubSyncResult { action: "pulled".to_string(), data: merged });
             };
             let local_changed = payload != baseline;
             let remote_changed = remote_data != baseline;
@@ -3835,7 +4000,20 @@ async fn github_sync_app_data_cmd(
                 }
                 (false, true) => Ok(GithubSyncResult { action: "pulled".to_string(), data: remote_data }),
                 (false, false) => Ok(GithubSyncResult { action: "unchanged".to_string(), data: payload }),
-                (true, true) => Err("Both this device and the repository changed since the last sync. Choose Pull or Push to resolve the conflict.".to_string()),
+                (true, true) => {
+                    // Auto-merge both devices' servers & modpacks instead of failing with a conflict error
+                    let merged = merge_snapshots(&remote_data, &payload);
+                    github_write_sync_file(
+                        &client,
+                        &token,
+                        owner,
+                        repository,
+                        &details.default_branch,
+                        &merged,
+                        Some(&sha),
+                    ).await?;
+                    Ok(GithubSyncResult { action: "pulled".to_string(), data: merged })
+                }
             }
         }
         _ => unreachable!(),
@@ -5081,15 +5259,16 @@ async fn materialize_shared_server_cmd(
             let mut sync_msg = "Shared server is ready locally.".to_string();
             if existing.git_repo_url.as_deref().map(str::trim).unwrap_or("").len() > 0 {
                 let creds = GitSync::resolve_credentials(&state, &existing);
+                let effective_branch = GitSync::effective_branch(&existing.id, &existing.git_branch);
                 let cfg_clone = existing.clone();
                 if let Ok(Ok(msg)) = tokio::task::spawn_blocking(move || -> Result<String> {
                     let repo = GitManager::ensure_repo(
                         Path::new(&cfg_clone.server_dir),
                         cfg_clone.git_repo_url.as_deref(),
-                        &cfg_clone.git_branch,
+                        &effective_branch,
                         &cfg_clone.git_ignored_paths,
                     )?;
-                    GitManager::pull(&repo, creds.as_ref(), &cfg_clone.git_branch)
+                    GitManager::pull(&repo, creds.as_ref(), &effective_branch)
                 })
                 .await
                 {
@@ -5161,11 +5340,7 @@ async fn materialize_shared_server_cmd(
         .filter(|u| !u.is_empty())
         .map(|s| s.to_string());
     if let Some(repo_url) = repo_url_opt {
-        let branch = if config.git.branch.trim().is_empty() {
-            "main".to_string()
-        } else {
-            config.git.branch.trim().to_string()
-        };
+        let branch = GitSync::effective_branch(&id, &config.git.branch);
         let ignored_paths = config.git.ignored_paths.clone();
         let dir_clone = server_dir.clone();
         let creds = read_github_token(&state).ok().and_then(|t| {

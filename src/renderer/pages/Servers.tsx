@@ -2081,10 +2081,11 @@ function GitTab({ formData, updateField }: { formData: Partial<ServerConfig>; up
 
           <div className="grid gap-4 md:grid-cols-2">
             <Input
-              label="Branch"
-              value={formData.git?.branch || 'main'}
+              label="Branch (auto-isolated per server if empty)"
+              value={formData.git?.branch || ''}
               onChange={(e) => updateField('git.branch', e.target.value)}
-              placeholder="main"
+              placeholder="server/<auto-id> (recommended)"
+              helperText="Leave blank to auto-isolate this server on its own branch"
             />
             <Input
               label="Username / Token"

@@ -113,9 +113,16 @@ function SyncSetupView({ server }: { server: ServerConfig }) {
   const defaultVaultUrl = repository?.htmlUrl
     ? `${repository.htmlUrl.replace(/\/$/, '')}.git`
     : '';
+  const defaultServerBranch = `server/${server.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+  const isLegacyDefaultBranch =
+    !server.git.branch ||
+    server.git.branch.toLowerCase() === 'main' ||
+    server.git.branch.toLowerCase() === 'master';
   const [repositories, setRepositories] = useState<GithubRepository[]>([]);
   const [repoUrl, setRepoUrl] = useState(server.git.repoUrl || defaultVaultUrl);
-  const [branch, setBranch] = useState(server.git.branch || repository?.defaultBranch || 'main');
+  const [branch, setBranch] = useState(
+    isLegacyDefaultBranch ? defaultServerBranch : server.git.branch,
+  );
   const [enabling, setEnabling] = useState(false);
 
   useEffect(() => {
@@ -125,7 +132,6 @@ function SyncSetupView({ server }: { server: ServerConfig }) {
         setRepositories(priv);
         if (!repoUrl && priv.length > 0) {
           setRepoUrl(`${priv[0].htmlUrl.replace(/\/$/, '')}.git`);
-          if (priv[0].defaultBranch) setBranch(priv[0].defaultBranch);
         }
       })
       .catch(() => {});
@@ -150,8 +156,10 @@ function SyncSetupView({ server }: { server: ServerConfig }) {
           ...server.git,
           enabled: true,
           repoUrl: cleanUrl,
-          branch: branch.trim() || 'main',
-          autoSync: true,
+          branch: branch.trim() || defaultServerBranch,
+          autoSync: false,
+          syncOnStart: true,
+          syncOnStop: true,
         },
       };
       await updateServerCommand(updatedServer);
@@ -191,11 +199,7 @@ function SyncSetupView({ server }: { server: ServerConfig }) {
               label="Select Private GitHub Repository"
               value={repoUrl}
               onChange={e => {
-                const selected = repositories.find(
-                  r => `${r.htmlUrl.replace(/\/$/, '')}.git` === e.target.value,
-                );
                 setRepoUrl(e.target.value);
-                if (selected?.defaultBranch) setBranch(selected.defaultBranch);
               }}
               options={[
                 { value: '', label: 'Choose a private repository…' },

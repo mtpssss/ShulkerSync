@@ -13,7 +13,7 @@ import { ModpackDetailPage, ModpacksPage } from './pages/Modpacks';
 import { FriendsPage } from './pages/Friends';
 import { OnboardingFlow } from './pages/Onboarding';
 import { PageLayout } from './components/layout/Sidebar';
-import { DEFAULT_THEME, useGithubAccountStore, useServersStore, useUIStore } from './lib/store';
+import { DEFAULT_THEME, useGithubAccountStore, usePlayersStore, useServersStore, useUIStore } from './lib/store';
 import { useServerEventsStore } from './lib/serverEvents';
 import { initGlobalCursorReactivity } from './lib/cursorReactivity';
 import { initAutoCloudSync } from './lib/cloudSync';
@@ -56,7 +56,8 @@ function adjustColor(hex: string, amount: number): string {
 function NativeBridgeSync() {
   const updateStatus = useServersStore(state => state.updateStatus);
   const updateServer = useServersStore(state => state.updateServer);
-  const addLog = useServersStore(state => state.addLog);
+  const addLogs = useServersStore(state => state.addLogs);
+  const addMetrics = usePlayersStore(state => state.addMetrics);
   const pushEvent = useServerEventsStore(state => state.pushEvent);
   const setLaunchProgress = useServerEventsStore(state => state.setLaunchProgress);
   const servers = useServersStore(state => state.servers);
@@ -162,10 +163,62 @@ function NativeBridgeSync() {
         console.error('Could not subscribe to server state updates:', error);
       });
 
+    // Batch incoming stdout log lines (flush every 80ms) so high-throughput server output never lags React
+    const pendingLogs = new Map<string, LogEntry[]>();
+    let flushTimer: number | null = null;
+    const flushLogs = () => {
+      flushTimer = null;
+      if (pendingLogs.size === 0) return;
+      for (const [sid, entries] of pendingLogs.entries()) {
+        // addLogs prepends newest-first, so reverse batch to keep chronological order
+        addLogs(sid, entries.reverse());
+      }
+      pendingLogs.clear();
+    };
+
     listen<LogEntry>('server-log', event => {
-      addLog({
+      const entry: LogEntry = {
         ...event.payload,
         timestamp: new Date(event.payload.timestamp),
+      };
+      const list = pendingLogs.get(entry.serverId);
+      if (list) list.push(entry);
+      else pendingLogs.set(entry.serverId, [entry]);
+      if (flushTimer === null) {
+        flushTimer = window.setTimeout(flushLogs, 80);
+      }
+    })
+      .then(stop => {
+        if (disposed) stop();
+        else unlisteners.push(stop);
+      })
+      .catch(() => {});
+
+    listen<{
+      server_id: string;
+      metrics: {
+        memory_used: number;
+        memory_max: number;
+        cpu_usage: number;
+        tps: number;
+        player_count: number;
+        entities: number;
+        tile_entities: number;
+        chunks_loaded: number;
+      };
+    }>('server-metrics', event => {
+      const { server_id, metrics } = event.payload;
+      if (!server_id || !metrics) return;
+      addMetrics(server_id, {
+        timestamp: new Date(),
+        tps: metrics.tps ?? 20,
+        memoryUsed: Math.round((metrics.memory_used ?? 0) / (1024 * 1024)),
+        memoryMax: Math.round((metrics.memory_max ?? 0) / (1024 * 1024)),
+        cpuUsage: metrics.cpu_usage ?? 0,
+        playerCount: metrics.player_count ?? 0,
+        entities: metrics.entities ?? 0,
+        tileEntities: metrics.tile_entities ?? 0,
+        chunksLoaded: metrics.chunks_loaded ?? 0,
       });
     })
       .then(stop => {
@@ -210,21 +263,44 @@ function NativeBridgeSync() {
       for (const [id, nativeCfg] of Object.entries(event.payload ?? {})) {
         const local = current[id];
         if (!local) continue;
+        const nextName = nativeCfg.name || local.name;
+        const nextDesc = nativeCfg.description ?? local.description;
+        const nextVersion = nativeCfg.version || local.version;
+        const nextIcon = nativeCfg.icon ?? local.icon;
+        const nextMemMin = nativeCfg.memory_min || local.memory.min;
+        const nextMemMax = nativeCfg.memory_max || local.memory.max;
+        const nextPort = nativeCfg.port ?? local.network.port;
+        const nextMaxPlayers = nativeCfg.max_players ?? local.network.maxPlayers;
+        const nextMotd = nativeCfg.motd ?? local.network.motd;
+        // Skip no-op updates so we don't bump updatedAt and trigger infinite cloud-sync loops
+        if (
+          nextName === local.name &&
+          nextDesc === local.description &&
+          nextVersion === local.version &&
+          nextIcon === local.icon &&
+          nextMemMin === local.memory.min &&
+          nextMemMax === local.memory.max &&
+          nextPort === local.network.port &&
+          nextMaxPlayers === local.network.maxPlayers &&
+          nextMotd === local.network.motd
+        ) {
+          continue;
+        }
         updateServer(id, {
-          name: nativeCfg.name || local.name,
-          description: nativeCfg.description ?? local.description,
-          version: nativeCfg.version || local.version,
-          icon: nativeCfg.icon ?? local.icon,
+          name: nextName,
+          description: nextDesc,
+          version: nextVersion,
+          icon: nextIcon,
           memory: {
             ...local.memory,
-            min: nativeCfg.memory_min || local.memory.min,
-            max: nativeCfg.memory_max || local.memory.max,
+            min: nextMemMin,
+            max: nextMemMax,
           },
           network: {
             ...local.network,
-            port: nativeCfg.port ?? local.network.port,
-            maxPlayers: nativeCfg.max_players ?? local.network.maxPlayers,
-            motd: nativeCfg.motd ?? local.network.motd,
+            port: nextPort,
+            maxPlayers: nextMaxPlayers,
+            motd: nextMotd,
           },
         });
       }
@@ -252,9 +328,10 @@ function NativeBridgeSync() {
 
     return () => {
       disposed = true;
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
       unlisteners.forEach(fn => fn());
     };
-  }, [updateStatus, addLog, pushEvent]);
+  }, [updateStatus, updateServer, addLogs, addMetrics, pushEvent, setLaunchProgress]);
 
   return null;
 }

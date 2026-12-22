@@ -216,12 +216,8 @@ export async function createGithubSyncSnapshot(): Promise<GithubSyncSnapshot> {
       clientId: ghState.discordClientId,
     },
     servers,
-    logs: Object.fromEntries(
-      Object.entries(serverState.logs).map(([serverId, entries]) => [
-        serverId,
-        entries.slice(0, 150),
-      ]),
-    ),
+    // Keep volatile console logs out of cloud app-data snapshots to prevent constant false sync conflicts
+    logs: {},
     modpacks,
   };
 }
@@ -239,7 +235,10 @@ function preserveLocalMachineFields(
       path: current?.java?.path,
       autoDetect: current ? current.java.autoDetect : true,
     },
-    git: { ...incoming.git, credentials: current?.git?.credentials },
+    git: {
+      ...incoming.git,
+      credentials: current?.git?.credentials,
+    },
     network: {
       ...incoming.network,
       rcon: incoming.network.rcon
@@ -248,6 +247,12 @@ function preserveLocalMachineFields(
             password: current?.network?.rcon?.password ?? '',
           }
         : undefined,
+      domainAccess: incoming.network.domainAccess
+        ? {
+            ...incoming.network.domainAccess,
+            duckdnsToken: current?.network?.domainAccess?.duckdnsToken ?? incoming.network.domainAccess.duckdnsToken ?? '',
+          }
+        : current?.network?.domainAccess,
     },
     backups: {
       ...incoming.backups,
@@ -292,13 +297,17 @@ export async function applyGithubSyncSnapshot(snapshot: GithubSyncSnapshot): Pro
       await restoreModpackFolders(snapshot.modpacks).catch(() => {});
     }
 
-    // 5. Merge servers and materialize any new cross-PC servers into Rust backend
+    // 5. Union-merge servers (never wipe unsynced local servers) and materialize any new cross-PC servers into Rust backend
     const currentServers = useServersStore.getState().servers;
-    const mergedServers = snapshot.servers.map(server =>
-      preserveLocalMachineFields(server, currentServers[server.id]),
-    );
+    const mergedById: Record<string, ServerConfig> = { ...currentServers };
+    for (const incoming of snapshot.servers) {
+      mergedById[incoming.id] = preserveLocalMachineFields(incoming, currentServers[incoming.id]);
+    }
+    const mergedServers = Object.values(mergedById);
     useServersStore.getState().setServers(mergedServers);
-    useServersStore.getState().setLogs(snapshot.logs);
+    if (snapshot.logs && Object.keys(snapshot.logs).length > 0) {
+      useServersStore.getState().setLogs(snapshot.logs);
+    }
 
     if (isTauri()) {
       for (const srv of mergedServers) {

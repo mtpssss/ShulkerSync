@@ -2855,6 +2855,11 @@ pub fn apply_server_manifest_to_config(server_dir: &Path, config: &mut ServerCon
         return false;
     };
 
+    // Never overwrite this server's name or settings with a manifest belonging to a different server!
+    if !manifest.id.trim().is_empty() && manifest.id.trim() != config.id.trim() {
+        return false;
+    }
+
     if !manifest.name.trim().is_empty() {
         config.name = manifest.name;
     }

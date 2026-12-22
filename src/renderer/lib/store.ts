@@ -161,9 +161,7 @@ export const useServersStore = create<ServersState>()(
       storage: createJSONStorage(() => localStorage),
       partialize: (state) => ({
         servers: state.servers,
-        logs: Object.fromEntries(
-          Object.entries(state.logs).map(([serverId, logs]) => [serverId, logs.slice(0, 200)])
-        ),
+        // Never persist live console logs into localStorage (synchronous JSON.stringify on every log line causes severe UI lag)
         selectedServerId: state.selectedServerId,
         expandedServers: Array.from(state.expandedServers),
         maxLogs: state.maxLogs,

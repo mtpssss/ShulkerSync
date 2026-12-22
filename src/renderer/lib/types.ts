@@ -113,6 +113,7 @@ export interface SharedServerRecord {
   repositoryFullName: string;
   minecraftVersion: string;
   loader: string;
+  gitBranch?: string;
   permissions: ServerAclPermissions;
   updatedAt: string;
 }

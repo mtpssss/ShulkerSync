@@ -83,6 +83,8 @@ pub struct ServerAclDocument {
     pub minecraft_version: String,
     #[serde(default)]
     pub loader: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub updated_at: String,
     pub members: HashMap<String, ServerAclPermissions>,
 }
@@ -96,6 +98,8 @@ pub struct SharedServerRecord {
     pub repository_full_name: String,
     pub minecraft_version: String,
     pub loader: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub permissions: ServerAclPermissions,
     pub updated_at: String,
 }
@@ -794,14 +798,21 @@ pub async fn update_server_friend_acl(
         repository.default_branch.as_str()
     };
 
-    // 1. Update `shulkersync/acl.json` inside the server's private repository
+    // 1. Update per-server ACL file `shulkersync/acl/<server_id>.json` so multiple servers never overwrite each other
+    let safe_server_id: String = server_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let acl_path = format!("shulkersync/acl/{}.json", safe_server_id);
+    let server_branch = format!("server/{}", safe_server_id);
+
     let existing = read_repo_json_file::<ServerAclDocument>(
         &client,
         &token,
         owner,
         repo,
         branch,
-        "shulkersync/acl.json",
+        &acl_path,
     )
     .await?;
 
@@ -809,12 +820,13 @@ pub async fn update_server_friend_acl(
         Some((doc, sha)) => (doc, Some(sha)),
         None => (
             ServerAclDocument {
-                schema_version: 1,
+                schema_version: 2,
                 server_id: server_id.clone(),
                 server_name: server_name.clone(),
                 owner: user.login.clone(),
                 minecraft_version: minecraft_version.clone(),
                 loader: loader.clone(),
+                git_branch: Some(server_branch.clone()),
                 updated_at: Local::now().to_rfc3339(),
                 members: HashMap::new(),
             },
@@ -824,6 +836,7 @@ pub async fn update_server_friend_acl(
 
     doc.server_id = server_id;
     doc.server_name = server_name;
+    doc.git_branch = Some(server_branch);
     if !minecraft_version.is_empty() {
         doc.minecraft_version = minecraft_version;
     }
@@ -883,8 +896,8 @@ pub async fn update_server_friend_acl(
         owner,
         repo,
         branch,
-        "shulkersync/acl.json",
-        &format!("Update ACL for @{}", friend),
+        &acl_path,
+        &format!("Update ACL for @{} ({})", friend, doc.server_name),
         &doc,
         sha.as_deref(),
     )
@@ -1194,7 +1207,16 @@ pub async fn discover_shared_servers(state: &AppState) -> Result<Vec<SharedServe
         .map_err(|e| format!("Could not read shared repositories: {}", e))?;
 
     let mut discovered = Vec::new();
+    let mut seen_server_ids = std::collections::HashSet::new();
     let mut acl_map = HashMap::new();
+
+    #[derive(Deserialize)]
+    struct GithubDirEntry {
+        name: String,
+        path: String,
+        #[serde(rename = "type")]
+        kind: String,
+    }
 
     for repo in repos {
         let branch = if repo.default_branch.is_empty() {
@@ -1202,29 +1224,75 @@ pub async fn discover_shared_servers(state: &AppState) -> Result<Vec<SharedServe
         } else {
             repo.default_branch.as_str()
         };
-        if let Ok(Some((acl_doc, _))) = read_repo_json_file::<ServerAclDocument>(
-            &client,
-            &token,
-            &repo.owner.login,
-            &repo.name,
-            branch,
-            "shulkersync/acl.json",
-        )
-        .await
+
+        // 1. Scan per-server ACL files in `shulkersync/acl/*.json`
+        let mut acl_paths: Vec<String> = Vec::new();
+        let dir_url = format!(
+            "https://api.github.com/repos/{}/{}/contents/shulkersync/acl",
+            repo.owner.login, repo.name
+        );
+        if let Ok(dir_resp) = client
+            .get(&dir_url)
+            .bearer_auth(&token)
+            .header("Accept", "application/vnd.github+json")
+            .query(&[("ref", branch)])
+            .send()
+            .await
         {
-            if let Some(perms) = acl_doc.members.get(&user_login_lower) {
-                if perms.any_enabled() {
-                    acl_map.insert(acl_doc.server_id.clone(), perms.clone());
-                    discovered.push(SharedServerRecord {
-                        server_id: acl_doc.server_id,
-                        server_name: acl_doc.server_name,
-                        owner: acl_doc.owner,
-                        repository_full_name: repo.full_name,
-                        minecraft_version: acl_doc.minecraft_version,
-                        loader: acl_doc.loader,
-                        permissions: perms.clone(),
-                        updated_at: acl_doc.updated_at,
-                    });
+            if dir_resp.status().is_success() {
+                if let Ok(entries) = dir_resp.json::<Vec<GithubDirEntry>>().await {
+                    for entry in entries {
+                        if entry.kind == "file"
+                            && entry.name.ends_with(".json")
+                            && entry.name != "manifest.json"
+                        {
+                            acl_paths.push(entry.path);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Also check legacy single-server `shulkersync/acl.json` for backward compatibility
+        acl_paths.push("shulkersync/acl.json".to_string());
+
+        for acl_path in acl_paths {
+            if let Ok(Some((acl_doc, _))) = read_repo_json_file::<ServerAclDocument>(
+                &client,
+                &token,
+                &repo.owner.login,
+                &repo.name,
+                branch,
+                &acl_path,
+            )
+            .await
+            {
+                if seen_server_ids.contains(&acl_doc.server_id) {
+                    continue;
+                }
+                if let Some(perms) = acl_doc.members.get(&user_login_lower) {
+                    if perms.any_enabled() {
+                        seen_server_ids.insert(acl_doc.server_id.clone());
+                        acl_map.insert(acl_doc.server_id.clone(), perms.clone());
+                        let default_branch_for_srv = format!(
+                            "server/{}",
+                            acl_doc
+                                .server_id
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                                .collect::<String>()
+                        );
+                        discovered.push(SharedServerRecord {
+                            server_id: acl_doc.server_id,
+                            server_name: acl_doc.server_name,
+                            owner: acl_doc.owner,
+                            repository_full_name: repo.full_name.clone(),
+                            minecraft_version: acl_doc.minecraft_version,
+                            loader: acl_doc.loader,
+                            git_branch: acl_doc.git_branch.or(Some(default_branch_for_srv)),
+                            permissions: perms.clone(),
+                            updated_at: acl_doc.updated_at,
+                        });
+                    }
                 }
             }
         }
