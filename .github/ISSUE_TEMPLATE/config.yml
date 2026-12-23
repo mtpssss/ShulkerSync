@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Latest MSI Installer
+    url: https://github.com/mtpssss/ShulkerSync/releases/latest
+    about: Download the latest Windows MSI build before reporting a bug.

@@ -1,0 +1,42 @@
+name: Bug Report / Сообщить о баге
+description: Report a bug or crash in ShulkerSync / Сообщить об ошибке или вылете
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve ShulkerSync! You can write in **English** or **Russian**.
+  - type: input
+    id: version
+    attributes:
+      label: ShulkerSync Version / Версия программы
+      placeholder: "e.g. v2.0.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area / Раздел
+      options:
+        - GitHub Sync / Синхронизация GitHub
+        - Minecraft Server / Запуск или лаги сервера
+        - Playit.gg / DuckDNS Tunnel
+        - Modpacks & Modrinth / Сборки и моды
+        - Friends & ACL / Друзья и права
+        - UI / Интерфейс
+        - Other / Другое
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / Что произошло?
+      description: Describe the bug and steps to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Error Message / Логи или текст ошибки
+      render: text

@@ -11,6 +11,8 @@
 
 [![Build & Release MSI](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml/badge.svg)](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/mtpssss/ShulkerSync?label=release&style=flat&color=111114)](https://github.com/mtpssss/ShulkerSync/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/mtpssss/ShulkerSync/total?style=flat&color=18181b)](https://github.com/mtpssss/ShulkerSync/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-18181b?style=flat)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20(MSI)-18181b?style=flat)](https://github.com/mtpssss/ShulkerSync/releases/latest)
 [![Tauri 2.0](https://img.shields.io/badge/Tauri-2.0-24C8DB?style=flat&logo=tauri&logoColor=white)](https://tauri.app/)
 [![React 18](https://img.shields.io/badge/React-18-61DAFB?style=flat&logo=react&logoColor=black)](https://react.dev/)

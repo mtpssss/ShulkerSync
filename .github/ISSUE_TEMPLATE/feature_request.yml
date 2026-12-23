@@ -1,0 +1,16 @@
+name: Feature Request / Предложить идею
+description: Suggest a new feature or improvement / Предложить новую функцию
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Feature Description / Описание идеи
+      description: What would you like ShulkerSync to do and why?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context / Детали или примеры
