@@ -83,5 +83,6 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ShulkerSync ${{ steps.tag.outputs.tag }}
-          generate_release_notes: true
+          body_path: .github/RELEASE_NOTES.md
+          make_latest: true
           files: src-tauri/target/release/bundle/msi/*.msi
