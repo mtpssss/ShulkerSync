@@ -231,7 +231,7 @@ pub fn select_best_java(
         .filter(|p| !p.is_empty() && p != "java" && p != "java.exe");
     let explicit_path = cleaned_explicit.as_deref();
 
-    // 1. If user explicitly disabled auto_detect and gave a valid existing binary, respect it
+    // 1. If user explicitly disabled auto_detect, strictly honor their chosen binary or version
     if !auto_detect {
         if let Some(path) = explicit_path {
             if Path::new(path).is_file() {
@@ -241,53 +241,55 @@ pub fn select_best_java(
                 );
             }
         }
-    }
-
-    // 2. If explicit path exists AND matches required major version, prefer it
-    if let Some(path) = explicit_path {
-        if Path::new(path).is_file() {
-            if let Some(inst) = installations.iter().find(|i| i.path.eq_ignore_ascii_case(path)) {
-                if let Some(major) = parse_java_major(&inst.version) {
-                    if major >= required_major {
-                        return (
-                            inst.path.clone(),
-                            format!(
-                                "Using Java {} ({}) for Minecraft {}",
-                                inst.version, inst.vendor, mc_version
-                            ),
-                        );
-                    }
-                }
-            } else {
+        if let Some(target_major) = parse_java_major(configured_version) {
+            if let Some(inst) = installations
+                .iter()
+                .find(|i| parse_java_major(&i.version) == Some(target_major))
+            {
                 return (
-                    path.to_string(),
-                    format!("Using custom Java binary ({})", path),
+                    inst.path.clone(),
+                    format!(
+                        "Using selected Java {} ({}) for Minecraft {}",
+                        inst.version, inst.vendor, mc_version
+                    ),
                 );
             }
         }
     }
 
-    let preferred_major = parse_java_major(configured_version)
-        .filter(|m| *m >= required_major)
-        .unwrap_or(required_major);
-
-    // 3. Exact match for preferred_major or required_major
-    for target in [preferred_major, required_major] {
-        if let Some(inst) = installations
-            .iter()
-            .find(|i| parse_java_major(&i.version) == Some(target))
-        {
-            return (
-                inst.path.clone(),
-                format!(
-                    "Auto-selected Java {} ({}) for Minecraft {}",
-                    inst.version, inst.vendor, mc_version
-                ),
-            );
+    // 2. When auto_detect is ON: if explicit path exists AND matches the EXACT required major, prefer it
+    if let Some(path) = explicit_path {
+        if Path::new(path).is_file() {
+            if let Some(inst) = installations.iter().find(|i| i.path.eq_ignore_ascii_case(path)) {
+                if parse_java_major(&inst.version) == Some(required_major) {
+                    return (
+                        inst.path.clone(),
+                        format!(
+                            "Using Java {} ({}) for Minecraft {}",
+                            inst.version, inst.vendor, mc_version
+                        ),
+                    );
+                }
+            }
         }
     }
 
-    // 4. Closest installed Java >= required_major
+    // 3. Always prefer an EXACT match for the Minecraft version's required Java major
+    //    (prevents launching MC 1.16.5/1.20.1 on Java 21/25 when Java 8/17 is installed!)
+    if let Some(inst) = installations
+        .iter()
+        .find(|i| parse_java_major(&i.version) == Some(required_major))
+    {
+        return (
+            inst.path.clone(),
+            format!(
+                "Auto-selected Java {} ({}) for Minecraft {}",
+                inst.version, inst.vendor, mc_version
+            ),
+        );
+    }
+
+    // 4. Closest compatible installed Java >= required_major
     let mut compatible: Vec<(&JavaInstallation, u32)> = installations
         .iter()
         .filter_map(|i| parse_java_major(&i.version).map(|m| (i, m)))
@@ -298,7 +300,7 @@ pub fn select_best_java(
         return (
             inst.path.clone(),
             format!(
-                "Auto-selected compatible Java {} ({}) for Minecraft {} (requires Java {}+)",
+                "Auto-selected compatible Java {} ({}) for Minecraft {} (recommended: Java {})",
                 inst.version, inst.vendor, mc_version, required_major
             ),
         );
@@ -309,7 +311,7 @@ pub fn select_best_java(
         return (
             inst.path.clone(),
             format!(
-                "Warning: Minecraft {} recommends Java {}+, falling back to detected Java {}",
+                "Warning: Minecraft {} requires Java {}, falling back to detected Java {}",
                 mc_version, required_major, inst.version
             ),
         );
@@ -318,10 +320,16 @@ pub fn select_best_java(
     (
         "java".to_string(),
         format!(
-            "Using system PATH 'java' (Minecraft {} recommends Java {}+)",
+            "Using system PATH 'java' (Minecraft {} requires Java {})",
             mc_version, required_major
         ),
     )
+}
+
+pub fn has_exact_java_major(installations: &[JavaInstallation], target_major: u32) -> bool {
+    installations
+        .iter()
+        .any(|i| parse_java_major(&i.version) == Some(target_major))
 }
 
 pub async fn resolve_java_for_server(config: &ServerConfig) -> (String, String) {
@@ -2902,10 +2910,437 @@ pub fn apply_server_manifest_to_config(server_dir: &Path, config: &mut ServerCon
     true
 }
 
-/// Copies all enabled `.jar` files from a local modpack into `<server_dir>/mods`.
-pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<usize, String> {
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyModpackResult {
+    pub copied: usize,
+    pub skipped_client_only: usize,
+    pub skipped_names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JarModInfo {
+    pub sha1: String,
+    pub file_name: String,
+    pub size: u64,
+    pub mod_id: Option<String>,
+    pub name: String,
+    pub version: String,
+    pub client_side: String,
+    pub server_side: String,
+    pub is_client_only: bool,
+}
+
+fn known_client_only_mod_id(mod_id: &str) -> bool {
+    let lower = mod_id.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "sodium"
+            | "iris"
+            | "oculus"
+            | "optifine"
+            | "modmenu"
+            | "xaerominimap"
+            | "xaeroworldmap"
+            | "lambdynamiclights"
+            | "entity_texture_features"
+            | "entity_model_features"
+            | "immediatelyfast"
+            | "reeses-sodium-options"
+            | "sodium-extra"
+            | "continuity"
+            | "zoomify"
+            | "ok_zoomer"
+            | "sound_physics_remastered"
+            | "presencefootsteps"
+            | "firstperson"
+            | "notenoughanimations"
+            | "skinlayers3d"
+            | "3dskinlayers"
+            | "freecam"
+            | "litematica"
+            | "minihud"
+            | "tweakeroo"
+            | "itemscroller"
+            | "rubidium"
+            | "embeddium"
+            | "indium"
+            | "ebe"
+            | "enhancedblockentities"
+            | "dynamic_fps"
+            | "dynamicfps"
+            | "cullleaves"
+            | "moreculling"
+            | "entityculling"
+            | "blur"
+            | "cherishedworlds"
+            | "controlling"
+            | "mousetweaks"
+            | "inventoryprofilesnext"
+            | "shulkerboxtooltip"
+            | "legendarytooltips"
+            | "chat_heads"
+            | "eatinganimationid"
+            | "visuality"
+            | "falling_leaves"
+            | "fallingleaves"
+            | "ambientsounds"
+            | "betterf3"
+            | "fancymenu"
+            | "drippyloadingscreen"
+            | "citresewn"
+            | "animatica"
+    )
+}
+
+fn compute_file_sha1(path: &Path) -> String {
+    use sha1::{Digest, Sha1};
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn clean_mod_name_from_filename(file_name: &str) -> String {
+    let base = file_name
+        .trim_end_matches(".disabled")
+        .trim_end_matches(".jar");
+    let cleaned = base.replace(['_', '+'], " ");
+    cleaned.trim().to_string()
+}
+
+/// Inspects a local `.jar` mod file (Fabric, Quilt, Forge, NeoForge, legacy mcmod.info)
+/// to extract its real name, version, modId, SHA-1 hash, and client/server side compatibility.
+pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
+    let file_name = jar_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown.jar")
+        .trim_end_matches(".disabled")
+        .to_string();
+    let size = jar_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let sha1 = compute_file_sha1(jar_path);
+
+    let mut mod_id: Option<String> = None;
+    let mut name = clean_mod_name_from_filename(&file_name);
+    let mut version = String::new();
+    let mut client_side = "optional".to_string();
+    let mut server_side = "optional".to_string();
+    let mut is_client_only = false;
+
+    let read_zip_text = |archive: &mut zip::ZipArchive<std::fs::File>, entry_name: &str| -> Option<String> {
+        let mut entry = archive.by_name(entry_name).ok()?;
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut raw).ok()?;
+        Some(raw)
+    };
+
+    if let Ok(file) = std::fs::File::open(jar_path) {
+        if let Ok(mut archive) = zip::ZipArchive::new(file) {
+            // 1. Fabric (`fabric.mod.json`)
+            if let Some(raw) = read_zip_text(&mut archive, "fabric.mod.json") {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(id) = json.get("id").and_then(|v| v.as_str()) {
+                        mod_id = Some(id.to_string());
+                    }
+                    if let Some(n) = json.get("name").and_then(|v| v.as_str()) {
+                        if !n.trim().is_empty() {
+                            name = n.trim().to_string();
+                        }
+                    }
+                    if let Some(v) = json.get("version").and_then(|v| v.as_str()) {
+                        version = v.trim().to_string();
+                    }
+                    if let Some(env) = json.get("environment").and_then(|v| v.as_str()) {
+                        match env.to_lowercase().as_str() {
+                            "client" => {
+                                is_client_only = true;
+                                client_side = "required".to_string();
+                                server_side = "unsupported".to_string();
+                            }
+                            "server" => {
+                                client_side = "unsupported".to_string();
+                                server_side = "required".to_string();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // 2. Quilt (`quilt.mod.json`)
+            else if let Some(raw) = read_zip_text(&mut archive, "quilt.mod.json") {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(id) = json.pointer("/quilt_loader/id").and_then(|v| v.as_str()) {
+                        mod_id = Some(id.to_string());
+                    }
+                    if let Some(n) = json.pointer("/quilt_loader/metadata/name").and_then(|v| v.as_str()) {
+                        if !n.trim().is_empty() {
+                            name = n.trim().to_string();
+                        }
+                    }
+                    if let Some(v) = json.pointer("/quilt_loader/version").and_then(|v| v.as_str()) {
+                        version = v.trim().to_string();
+                    }
+                    if let Some(env) = json.pointer("/minecraft/environment").and_then(|v| v.as_str()) {
+                        if env.eq_ignore_ascii_case("client") {
+                            is_client_only = true;
+                            client_side = "required".to_string();
+                            server_side = "unsupported".to_string();
+                        }
+                    }
+                }
+            }
+            // 3. NeoForge / Forge (`META-INF/neoforge.mods.toml` or `META-INF/mods.toml`)
+            else if let Some(raw) = read_zip_text(&mut archive, "META-INF/neoforge.mods.toml")
+                .or_else(|| read_zip_text(&mut archive, "META-INF/mods.toml"))
+            {
+                let id_re = regex::Regex::new(r#"(?m)^\s*modId\s*=\s*"([^"]+)""#).ok();
+                let name_re = regex::Regex::new(r#"(?m)^\s*displayName\s*=\s*"([^"]+)""#).ok();
+                let ver_re = regex::Regex::new(r#"(?m)^\s*version\s*=\s*"([^"]+)""#).ok();
+                let client_only_re = regex::Regex::new(r#"(?mi)^\s*clientSideOnly\s*=\s*true"#).ok();
+                let display_test_re = regex::Regex::new(r#"(?mi)displayTest\s*=\s*"IGNORE_ALL_VERSION""#).ok();
+
+                if let Some(cap) = id_re.and_then(|r| r.captures(&raw)) {
+                    mod_id = Some(cap[1].to_string());
+                }
+                if let Some(cap) = name_re.and_then(|r| r.captures(&raw)) {
+                    let dn = cap[1].trim();
+                    if !dn.is_empty() {
+                        name = dn.to_string();
+                    }
+                }
+                if let Some(cap) = ver_re.and_then(|r| r.captures(&raw)) {
+                    let v = cap[1].trim();
+                    if !v.contains("${") {
+                        version = v.to_string();
+                    }
+                }
+                if client_only_re.is_some_and(|r| r.is_match(&raw)) {
+                    is_client_only = true;
+                    client_side = "required".to_string();
+                    server_side = "unsupported".to_string();
+                } else if display_test_re.is_some_and(|r| r.is_match(&raw))
+                    && raw.to_lowercase().contains("side=\"client\"")
+                {
+                    is_client_only = true;
+                    client_side = "required".to_string();
+                    server_side = "unsupported".to_string();
+                }
+            }
+            // 4. Legacy Forge (`mcmod.info`)
+            else if let Some(raw) = read_zip_text(&mut archive, "mcmod.info") {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let first = json
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .or_else(|| json.get("modList").and_then(|v| v.as_array()).and_then(|a| a.first()));
+                    if let Some(item) = first {
+                        if let Some(id) = item.get("modid").and_then(|v| v.as_str()) {
+                            mod_id = Some(id.to_string());
+                        }
+                        if let Some(n) = item.get("name").and_then(|v| v.as_str()) {
+                            if !n.trim().is_empty() {
+                                name = n.trim().to_string();
+                            }
+                        }
+                        if let Some(v) = item.get("version").and_then(|v| v.as_str()) {
+                            version = v.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_client_only {
+        if let Some(ref id) = mod_id {
+            if known_client_only_mod_id(id) {
+                is_client_only = true;
+                client_side = "required".to_string();
+                server_side = "unsupported".to_string();
+            }
+        }
+    }
+
+    JarModInfo {
+        sha1,
+        file_name,
+        size,
+        mod_id,
+        name,
+        version,
+        client_side,
+        server_side,
+        is_client_only,
+    }
+}
+
+/// Identifies a batch of `.jar` files via Modrinth's SHA-1 hash API (`/v2/version_files` + `/v2/projects`),
+/// falling back cleanly to local `.jar` metadata (`fabric.mod.json` / `mods.toml`) for private/custom mods.
+pub async fn identify_jars_with_modrinth(
+    jar_paths: &[PathBuf],
+    loader_hint: &str,
+) -> Vec<crate::ModpackModRecord> {
+    let local_infos: Vec<JarModInfo> = jar_paths.iter().map(|p| inspect_jar_metadata(p)).collect();
+    let hashes: Vec<String> = local_infos
+        .iter()
+        .filter(|i| !i.sha1.is_empty())
+        .map(|i| i.sha1.clone())
+        .collect();
+
+    let mut mr_versions: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut mr_projects: HashMap<String, serde_json::Value> = HashMap::new();
+
+    if !hashes.is_empty() {
+        if let Ok(client) = modrinth_client() {
+            if let Ok(resp) = client
+                .post("https://api.modrinth.com/v2/version_files")
+                .json(&serde_json::json!({
+                    "hashes": hashes,
+                    "algorithm": "sha1"
+                }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(map) = resp.json::<HashMap<String, serde_json::Value>>().await {
+                        mr_versions = map;
+                    }
+                }
+            }
+
+            let project_ids: Vec<String> = mr_versions
+                .values()
+                .filter_map(|v| v.get("project_id").and_then(|p| p.as_str()).map(|s| s.to_string()))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            if !project_ids.is_empty() {
+                if let Ok(ids_json) = serde_json::to_string(&project_ids) {
+                    if let Ok(resp) = client
+                        .get("https://api.modrinth.com/v2/projects")
+                        .query(&[("ids", ids_json)])
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(list) = resp.json::<Vec<serde_json::Value>>().await {
+                                for proj in list {
+                                    if let Some(pid) = proj.get("id").and_then(|v| v.as_str()) {
+                                        mr_projects.insert(pid.to_string(), proj);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    local_infos
+        .into_iter()
+        .map(|info| {
+            if let Some(ver) = mr_versions.get(&info.sha1) {
+                let project_id = ver
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let version_id = ver
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let version_number = ver
+                    .get("version_number")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| info.version.clone());
+                let url = ver
+                    .get("files")
+                    .and_then(|f| f.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|item| {
+                                item.get("hashes")
+                                    .and_then(|h| h.get("sha1"))
+                                    .and_then(|s| s.as_str())
+                                    == Some(info.sha1.as_str())
+                            })
+                            .or_else(|| arr.first())
+                    })
+                    .and_then(|f| f.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+
+                let proj = mr_projects.get(&project_id);
+                let title = proj
+                    .and_then(|p| p.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| info.name.clone());
+                let client_side = proj
+                    .and_then(|p| p.get("client_side"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| info.client_side.clone());
+                let server_side = proj
+                    .and_then(|p| p.get("server_side"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| info.server_side.clone());
+
+                crate::ModpackModRecord {
+                    project_id,
+                    title,
+                    version_id,
+                    version_number,
+                    file_name: info.file_name,
+                    url,
+                    size: info.size,
+                    client_side,
+                    server_side,
+                    loader: loader_hint.to_string(),
+                }
+            } else {
+                let short_hash: String = info.sha1.chars().take(10).collect();
+                let custom_id = if let Some(ref mid) = info.mod_id {
+                    format!("custom:{}", mid)
+                } else {
+                    format!("custom:{}", short_hash)
+                };
+                crate::ModpackModRecord {
+                    project_id: custom_id,
+                    title: info.name,
+                    version_id: short_hash,
+                    version_number: if info.version.is_empty() {
+                        "custom".to_string()
+                    } else {
+                        info.version
+                    },
+                    file_name: info.file_name,
+                    url: String::new(),
+                    size: info.size,
+                    client_side: info.client_side,
+                    server_side: info.server_side,
+                    loader: loader_hint.to_string(),
+                }
+            }
+        })
+        .collect()
+}
+
+/// Copies all enabled SERVER-COMPATIBLE `.jar` files from a local modpack into `<server_dir>/mods`,
+/// automatically filtering out client-only mods (both from modpack metadata and from `.jar` internals).
+pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<ApplyModpackResult, String> {
     let base_dir = modpack_base_dir()?;
-    let (pack_dir, _) = find_modpack_by_id(&base_dir, pack_id)?;
+    let (pack_dir, record) = find_modpack_by_id(&base_dir, pack_id)?;
     let src_mods = pack_dir.join("mods");
     if !src_mods.is_dir() {
         return Err("This modpack has no downloaded mods yet.".to_string());
@@ -2914,7 +3349,13 @@ pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<usize
     std::fs::create_dir_all(&dst_mods)
         .map_err(|e| format!("Could not create server mods folder: {}", e))?;
 
+    let mut meta_by_file: HashMap<String, &crate::ModpackModRecord> = HashMap::new();
+    for m in &record.mods {
+        meta_by_file.insert(m.file_name.to_lowercase(), m);
+    }
+
     let mut copied = 0usize;
+    let mut skipped_names: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&src_mods)
         .map_err(|e| format!("Could not read modpack mods folder: {}", e))?
     {
@@ -2927,11 +3368,31 @@ pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<usize
         if !name.to_lowercase().ends_with(".jar") {
             continue;
         }
+
+        // 1. Check Modrinth / manifest server_side metadata
+        if let Some(meta) = meta_by_file.get(&name.to_lowercase()) {
+            if meta.server_side.eq_ignore_ascii_case("unsupported") {
+                skipped_names.push(if meta.title.is_empty() { name } else { meta.title.clone() });
+                continue;
+            }
+        }
+
+        // 2. Also inspect the JAR itself (`fabric.mod.json` / `mods.toml` / known client-only IDs)
+        let jar_info = inspect_jar_metadata(&path);
+        if jar_info.is_client_only {
+            skipped_names.push(if jar_info.name.is_empty() { name } else { jar_info.name });
+            continue;
+        }
+
         std::fs::copy(&path, dst_mods.join(&name))
             .map_err(|e| format!("Could not copy {}: {}", name, e))?;
         copied += 1;
     }
-    Ok(copied)
+    Ok(ApplyModpackResult {
+        copied,
+        skipped_client_only: skipped_names.len(),
+        skipped_names,
+    })
 }
 
 #[cfg(test)]

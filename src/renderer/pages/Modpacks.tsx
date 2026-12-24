@@ -57,6 +57,9 @@ import { useT } from '../lib/i18n';
 import { useGithubAccountStore, useServersStore } from '../lib/store';
 import {
   applyModpackToServer,
+  scanModpackMods,
+  syncModpackCustomMods,
+  uploadCustomModpackMods,
   createModpackFolder,
   deleteModpack,
   duplicateModpack,
@@ -298,7 +301,9 @@ function ShareModpackModal({
     setSending(true);
     setError(null);
     try {
-      const manifest = buildModpackManifest(pack);
+      // Automatically upload any custom (non-Modrinth) .jar mods to GitHub Vault before sharing
+      const syncedPack = await syncModpackCustomMods(pack.id, repository.fullName).catch(() => pack);
+      const manifest = buildModpackManifest(syncedPack);
       await shareModpackWithFriend(
         repository.fullName,
         cleanTarget,
@@ -1563,6 +1568,11 @@ export function ModpackDetailPage() {
   const [applyModalOpen, setApplyModalOpen] = useState(false);
   const [targetServerId, setTargetServerId] = useState('');
   const [applyingToServer, setApplyingToServer] = useState(false);
+  const [uploadingCustomMods, setUploadingCustomMods] = useState(false);
+  const [scanningMods, setScanningMods] = useState(false);
+  const customModInputRef = useRef<HTMLInputElement | null>(null);
+  const repository = useGithubAccountStore(state => state.repository);
+  const authMode = useGithubAccountStore(state => state.authMode);
   const [configureOpen, setConfigureOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -2262,16 +2272,99 @@ export function ModpackDetailPage() {
     }
   };
 
+  const handleUploadCustomJars = async (event: ChangeEvent<HTMLInputElement>) => {
+    const fileList = event.target.files;
+    if (!fileList || fileList.length === 0 || !pack) return;
+    setUploadingCustomMods(true);
+    try {
+      const payloads: Array<{ fileName: string; bytes: number[] }> = [];
+      for (const file of Array.from(fileList)) {
+        const buf = await file.arrayBuffer();
+        payloads.push({
+          fileName: file.name,
+          bytes: Array.from(new Uint8Array(buf)),
+        });
+      }
+      const repoFull = authMode === 'github' ? repository?.fullName ?? null : null;
+      const updated = await uploadCustomModpackMods(pack.id, payloads, repoFull);
+      setPack(updated);
+      setSelectedMods(
+        updated.mods.map(m => ({
+          projectId: m.projectId,
+          title: m.title,
+          versionId: m.versionId,
+          versionNumber: m.versionNumber,
+          fileName: m.fileName,
+          url: m.url || '',
+          size: m.size,
+          clientSide: m.clientSide || 'optional',
+          serverSide: m.serverSide || 'optional',
+          loader: (m.loader || updated.loader) as ServerType,
+        })),
+      );
+      await refreshDiskMods(pack.id);
+      addToast({
+        type: 'success',
+        title: `Uploaded ${payloads.length} custom mod${payloads.length === 1 ? '' : 's'}`,
+        message: repoFull
+          ? 'Identified via Modrinth / JAR metadata and synced to GitHub Vault for sharing.'
+          : 'Identified via Modrinth / JAR metadata.',
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not upload custom mods', message: String(cause) });
+    } finally {
+      setUploadingCustomMods(false);
+      event.target.value = '';
+    }
+  };
+
+  const handleScanAndIdentifyMods = async () => {
+    if (!pack) return;
+    setScanningMods(true);
+    try {
+      const updated = await scanModpackMods(pack.id);
+      setPack(updated);
+      setSelectedMods(
+        updated.mods.map(m => ({
+          projectId: m.projectId,
+          title: m.title,
+          versionId: m.versionId,
+          versionNumber: m.versionNumber,
+          fileName: m.fileName,
+          url: m.url || '',
+          size: m.size,
+          clientSide: m.clientSide || 'optional',
+          serverSide: m.serverSide || 'optional',
+          loader: (m.loader || updated.loader) as ServerType,
+        })),
+      );
+      await refreshDiskMods(pack.id);
+      addToast({
+        type: 'success',
+        title: 'Mod folder scanned',
+        message: `Identified ${updated.mods.length} mod${updated.mods.length === 1 ? '' : 's'} via Modrinth SHA-1 & JAR metadata.`,
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Scan failed', message: String(cause) });
+    } finally {
+      setScanningMods(false);
+    }
+  };
+
   const handleApplyToServer = async () => {
     if (!targetServerId) return;
     setApplyingToServer(true);
     try {
-      const copied = await applyModpackToServer(pack.id, targetServerId);
+      const res = await applyModpackToServer(pack.id, targetServerId);
       const srv = serversMap[targetServerId];
+      const skippedNote =
+        res.skippedClientOnly > 0
+          ? ` Skipped ${res.skippedClientOnly} client-only mod${res.skippedClientOnly === 1 ? '' : 's'} (${res.skippedNames.slice(0, 4).join(', ')}${res.skippedNames.length > 4 ? '…' : ''}).`
+          : '';
       addToast({
         type: 'success',
         title: `Applied "${pack.name}" to ${srv?.name ?? 'server'}`,
-        message: `Copied ${copied} enabled mod${copied === 1 ? '' : 's'} into the server mods folder.`,
+        message: `Copied ${res.copied} server-compatible mod${res.copied === 1 ? '' : 's'}.${skippedNote}`,
       });
       setApplyModalOpen(false);
     } catch (cause) {
@@ -2375,6 +2468,46 @@ export function ModpackDetailPage() {
             onClick={() => void handleInstallDependenciesBatch(unifiedMods)}
           >
             {installingAllDeps ? 'Resolving…' : 'Install Deps'}
+          </Button>
+          <input
+            ref={customModInputRef}
+            type="file"
+            accept=".jar"
+            multiple
+            className="hidden"
+            onChange={e => void handleUploadCustomJars(e)}
+          />
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={uploadingCustomMods}
+            leftIcon={
+              uploadingCustomMods ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FileUp className="h-3.5 w-3.5" />
+              )
+            }
+            onClick={() => customModInputRef.current?.click()}
+          >
+            {uploadingCustomMods ? 'Uploading…' : 'Upload .jar'}
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={scanningMods}
+            leftIcon={
+              scanningMods ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Search className="h-3.5 w-3.5" />
+              )
+            }
+            onClick={() => void handleScanAndIdentifyMods()}
+          >
+            {scanningMods ? 'Identifying…' : 'Identify Mods'}
           </Button>
           <div className="inline-flex items-center gap-0.5 rounded-xl border border-border-primary bg-bg-tertiary/55 p-0.5">
             <button

@@ -1,0 +1,2203 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Obsidian Glass UI — Тест дизайна</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    /* =====================================================================
+       Obsidian Glass UI — Spatial Monochrome Design System Tokens
+       ===================================================================== */
+    :root {
+      /* Light Mode — Soft Alabaster / Cool Mist */
+      --rgb-bg-primary: 244 244 246;
+      --rgb-bg-secondary: 250 250 252;
+      --rgb-bg-tertiary: 235 235 240;
+      --rgb-bg-elevated: 255 255 255;
+      --color-bg-overlay: rgba(10, 10, 12, 0.42);
+
+      --color-border-primary: rgba(0, 0, 0, 0.08);
+      --color-border-secondary: rgba(0, 0, 0, 0.15);
+      --color-border-specular: rgba(255, 255, 255, 0.9);
+
+      --rgb-text-primary: 10 10 12;
+      --rgb-text-secondary: 72 72 82;
+      --rgb-text-muted: 118 118 130;
+      --rgb-text-inverse: 255 255 255;
+
+      --rgb-accent-primary: 10 10 12;
+      --rgb-accent-hover: 36 36 42;
+      --color-accent-primary: #0a0a0c;
+      --color-accent-hover: #24242a;
+      --color-accent-glow: rgba(10, 10, 12, 0.14);
+
+      --glass-bg: rgba(255, 255, 255, 0.66);
+      --glass-strong-bg: rgba(255, 255, 255, 0.88);
+      --glass-elevated-bg: rgba(255, 255, 255, 0.74);
+      --glass-spotlight: rgba(10, 10, 12, 0.055);
+      --glass-border-hover: rgba(0, 0, 0, 0.18);
+      --shadow-glass: 0 10px 30px -10px rgba(10, 10, 14, 0.08), inset 0 1px 0 0 rgba(255, 255, 255, 0.92);
+      --shadow-glass-hover: 0 20px 42px -12px rgba(10, 10, 14, 0.14), inset 0 1px 0 0 rgba(255, 255, 255, 1);
+      --shadow-accent-glow: 0 8px 22px -4px rgba(10, 10, 12, 0.24), 0 0 0 1px rgba(10, 10, 12, 0.08);
+      --ascii-opacity: 0.17;
+      --particle-rgb: 10, 10, 14;
+      --blur-amount: 18px;
+      --card-tilt-max: 5;
+
+      /* Strictly muted semantic colors for status pills only */
+      --status-ok-bg: rgba(16, 185, 129, 0.12);
+      --status-ok-fg: #047857;
+      --status-ok-border: rgba(16, 185, 129, 0.28);
+
+      --status-warn-bg: rgba(245, 158, 11, 0.12);
+      --status-warn-fg: #b45309;
+      --status-warn-border: rgba(245, 158, 11, 0.28);
+
+      --status-err-bg: rgba(244, 63, 94, 0.12);
+      --status-err-fg: #be123c;
+      --status-err-border: rgba(244, 63, 94, 0.28);
+
+      --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --font-display: 'Space Grotesk', 'Inter', ui-sans-serif, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, ui-monospace, monospace;
+      --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    :root.dark {
+      /* Dark Mode — Deep Obsidian Canvas */
+      --rgb-bg-primary: 9 9 11;
+      --rgb-bg-secondary: 15 15 18;
+      --rgb-bg-tertiary: 24 24 29;
+      --rgb-bg-elevated: 28 28 34;
+      --color-bg-overlay: rgba(4, 4, 6, 0.66);
+
+      --color-border-primary: rgba(255, 255, 255, 0.09);
+      --color-border-secondary: rgba(255, 255, 255, 0.17);
+      --color-border-specular: rgba(255, 255, 255, 0.14);
+
+      --rgb-text-primary: 250 250 252;
+      --rgb-text-secondary: 168 168 179;
+      --rgb-text-muted: 128 128 140;
+      --rgb-text-inverse: 9 9 11;
+
+      --rgb-accent-primary: 255 255 255;
+      --rgb-accent-hover: 228 228 233;
+      --color-accent-primary: #ffffff;
+      --color-accent-hover: #e4e4e9;
+      --color-accent-glow: rgba(255, 255, 255, 0.14);
+
+      --glass-bg: rgba(20, 20, 24, 0.52);
+      --glass-strong-bg: rgba(18, 18, 22, 0.86);
+      --glass-elevated-bg: rgba(26, 26, 32, 0.58);
+      --glass-spotlight: rgba(255, 255, 255, 0.085);
+      --glass-border-hover: rgba(255, 255, 255, 0.24);
+      --shadow-glass: 0 14px 36px -12px rgba(0, 0, 0, 0.55), inset 0 1px 0 0 rgba(255, 255, 255, 0.12), inset 1px 0 0 0 rgba(255, 255, 255, 0.05);
+      --shadow-glass-hover: 0 24px 52px -12px rgba(0, 0, 0, 0.72), 0 0 28px rgba(255, 255, 255, 0.06), inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
+      --shadow-accent-glow: 0 0 24px rgba(255, 255, 255, 0.14), 0 4px 14px rgba(0, 0, 0, 0.35);
+      --ascii-opacity: 0.22;
+      --particle-rgb: 255, 255, 255;
+
+      --status-ok-bg: rgba(16, 185, 129, 0.14);
+      --status-ok-fg: #6ee7b7;
+      --status-ok-border: rgba(16, 185, 129, 0.26);
+
+      --status-warn-bg: rgba(245, 158, 11, 0.14);
+      --status-warn-fg: #fcd34d;
+      --status-warn-border: rgba(245, 158, 11, 0.26);
+
+      --status-err-bg: rgba(244, 63, 94, 0.14);
+      --status-err-fg: #fda4af;
+      --status-err-border: rgba(244, 63, 94, 0.26);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background-color: rgb(var(--rgb-bg-primary));
+      color: rgb(var(--rgb-text-primary));
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+      transition: background-color 280ms var(--ease-snappy), color 220ms var(--ease-snappy);
+    }
+
+    html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+    }
+
+    /* Ambient layers (z-0, pointer-events: none) */
+    #ambient-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    #ascii-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 2rem 3rem;
+      overflow: hidden;
+      opacity: var(--ascii-opacity);
+      filter: blur(1px);
+      transition: opacity 280ms var(--ease-snappy);
+    }
+
+    #ascii-backdrop pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: clamp(10px, 1.1vw, 15px);
+      line-height: 1.05;
+      letter-spacing: 0.03em;
+      white-space: pre;
+      color: rgb(var(--rgb-text-primary));
+      will-change: transform;
+    }
+
+    /* Glass utilities */
+    .glass {
+      background: var(--glass-bg);
+      backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      -webkit-backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      border: 1px solid var(--color-border-primary);
+      box-shadow: var(--shadow-glass);
+    }
+
+    .glass-strong {
+      background: var(--glass-strong-bg);
+      backdrop-filter: blur(24px) saturate(150%);
+      -webkit-backdrop-filter: blur(24px) saturate(150%);
+      border: 1px solid var(--color-border-secondary);
+      box-shadow: var(--shadow-glass-hover);
+    }
+
+    /* App Shell (z-10) */
+    .app-shell {
+      position: relative;
+      z-index: 10;
+      display: flex;
+      min-height: 100vh;
+    }
+
+    /* Collapsible Frosted Sidebar */
+    .sidebar {
+      width: 260px;
+      flex-shrink: 0;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 14px;
+      border-right: 1px solid var(--color-border-primary);
+      border-top: none;
+      border-bottom: none;
+      border-left: none;
+      transition: width 260ms var(--ease-snappy), padding 260ms var(--ease-snappy);
+      z-index: 20;
+    }
+
+    .sidebar.collapsed {
+      width: 72px;
+      padding: 16px 12px;
+      align-items: center;
+    }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 40px;
+    }
+
+    .brand-mark {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-cube {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      background: var(--color-accent-primary);
+      color: rgb(var(--rgb-text-inverse));
+      box-shadow: var(--shadow-accent-glow);
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .brand-title {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: rgb(var(--rgb-text-muted));
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    .sidebar.collapsed .brand-text,
+    .sidebar.collapsed .sidebar-search-wrap,
+    .sidebar.collapsed .nav-label,
+    .sidebar.collapsed .sidebar-footer-details {
+      display: none;
+    }
+
+    .sidebar.collapsed .sidebar-brand {
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      border: 1px solid var(--color-border-primary);
+      background: transparent;
+      color: rgb(var(--rgb-text-secondary));
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background 160ms var(--ease-snappy), color 160ms var(--ease-snappy), transform 120ms var(--ease-snappy), border-color 160ms var(--ease-snappy);
+    }
+
+    .icon-btn:hover {
+      background: rgba(var(--rgb-accent-primary) / 0.08);
+      color: rgb(var(--rgb-text-primary));
+      border-color: var(--color-border-secondary);
+    }
+
+    .icon-btn:active {
+      transform: scale(0.95);
+    }
+
+    .sidebar-search-wrap {
+      position: relative;
+    }
+
+    .sidebar-search {
+      width: 100%;
+      height: 36px;
+      padding: 0 12px 0 34px;
+      border-radius: 10px;
+      border: 1px solid var(--color-border-primary);
+      background: rgba(var(--rgb-bg-tertiary) / 0.55);
+      color: rgb(var(--rgb-text-primary));
+      font-family: var(--font-sans);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 180ms var(--ease-snappy), box-shadow 180ms var(--ease-snappy);
+    }
+
+    .sidebar-search:focus {
+      border-color: var(--color-accent-primary);
+      box-shadow: 0 0 0 2px var(--color-accent-glow);
+    }
+
+    .sidebar-search-icon {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: rgb(var(--rgb-text-muted));
+      pointer-events: none;
+      display: flex;
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      width: 100%;
+    }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 38px;
+      padding: 0 11px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: rgb(var(--rgb-text-secondary));
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+      transition: background 180ms var(--ease-snappy), color 180ms var(--ease-snappy), transform 120ms var(--ease-snappy);
+    }
+
+    .sidebar.collapsed .nav-item {
+      justify-content: center;
+      padding: 0;
+      width: 40px;
+      height: 40px;
+    }
+
+    .nav-item:hover {
+      background: rgba(var(--rgb-accent-primary) / 0.06);
+      color: rgb(var(--rgb-text-primary));
+    }
+
+    .nav-item.active {
+      background: var(--color-accent-primary);
+      color: rgb(var(--rgb-text-inverse));
+      box-shadow: var(--shadow-accent-glow);
+    }
+
+    .nav-item:active {
+      transform: scale(0.98);
+    }
+
+    .sidebar-footer {
+      border-top: 1px solid var(--color-border-primary);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 100%;
+    }
+
+    .telemetry-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    .telemetry-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #10b981;
+      display: inline-block;
+      margin-right: 6px;
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.55);
+    }
+
+    /* Main Content */
+    .main {
+      flex: 1;
+      min-width: 0;
+      padding: 24px 28px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      max-width: 1280px;
+    }
+
+    /* Top Header & Uniform h-10 Toolbar */
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .header-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(24px, 3vw, 32px);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+
+    .header-sub {
+      margin: 6px 0 0;
+      color: rgb(var(--rgb-text-secondary));
+      font-size: 14px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .h-10 {
+      height: 40px;
+    }
+
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-box input {
+      height: 40px;
+      width: 210px;
+      padding: 0 12px 0 36px;
+      border-radius: 11px;
+      border: 1px solid var(--color-border-primary);
+      background: var(--glass-bg);
+      backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      -webkit-backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      color: rgb(var(--rgb-text-primary));
+      font-size: 13px;
+      outline: none;
+      transition: border-color 180ms var(--ease-snappy), box-shadow 180ms var(--ease-snappy);
+    }
+
+    .search-box input:focus {
+      border-color: var(--color-accent-primary);
+      box-shadow: 0 0 0 2px var(--color-accent-glow);
+    }
+
+    .search-box .search-ic {
+      position: absolute;
+      left: 12px;
+      color: rgb(var(--rgb-text-muted));
+      pointer-events: none;
+      display: flex;
+    }
+
+    .btn {
+      height: 40px;
+      padding: 0 15px;
+      border-radius: 11px;
+      border: 1px solid var(--color-border-primary);
+      background: var(--glass-bg);
+      backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      -webkit-backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      color: rgb(var(--rgb-text-primary));
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 180ms var(--ease-snappy), border-color 180ms var(--ease-snappy), transform 120ms var(--ease-snappy), box-shadow 180ms var(--ease-snappy);
+    }
+
+    .btn:hover {
+      border-color: var(--glass-border-hover);
+      box-shadow: var(--shadow-glass);
+    }
+
+    .btn:active {
+      transform: scale(0.98);
+    }
+
+    .btn-primary {
+      background: var(--color-accent-primary);
+      color: rgb(var(--rgb-text-inverse));
+      border-color: transparent;
+      box-shadow: var(--shadow-accent-glow);
+      font-weight: 600;
+    }
+
+    .btn-primary:hover {
+      background: var(--color-accent-hover);
+      border-color: transparent;
+      box-shadow: var(--shadow-accent-glow);
+    }
+
+    .btn-sm {
+      height: 32px;
+      padding: 0 11px;
+      font-size: 12px;
+      border-radius: 9px;
+    }
+
+    /* Segmented Tabs with sliding monochrome pill */
+    .segmented {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 12px;
+      background: var(--glass-bg);
+      backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      -webkit-backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      border: 1px solid var(--color-border-primary);
+      height: 40px;
+    }
+
+    .segmented-indicator {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 3px;
+      border-radius: 9px;
+      background: var(--color-accent-primary);
+      box-shadow: var(--shadow-accent-glow);
+      transition: transform 280ms var(--ease-snappy), width 280ms var(--ease-snappy);
+      pointer-events: none;
+    }
+
+    .segmented button {
+      position: relative;
+      z-index: 1;
+      height: 100%;
+      padding: 0 12px;
+      border: none;
+      background: transparent;
+      color: rgb(var(--rgb-text-secondary));
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 200ms var(--ease-snappy);
+    }
+
+    .segmented button.active {
+      color: rgb(var(--rgb-text-inverse));
+    }
+
+    /* InteractiveGlassCard (3D cursor-depressed tilt + 3 overlay layers) */
+    .glass-card {
+      position: relative;
+      border-radius: 18px;
+      padding: 20px;
+      background: var(--glass-bg);
+      backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      -webkit-backdrop-filter: blur(var(--blur-amount)) saturate(140%);
+      border: 1px solid var(--color-border-primary);
+      box-shadow: var(--shadow-glass);
+      transform-style: preserve-3d;
+      will-change: transform;
+      overflow: hidden;
+      --mx: 50%;
+      --my: 50%;
+      --spot-o: 0;
+    }
+
+    .glass-card:hover {
+      border-color: var(--glass-border-hover);
+      box-shadow: var(--shadow-glass-hover);
+    }
+
+    /* Layer 1: Top 1px specular highlight */
+    .glass-card::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 1px;
+      pointer-events: none;
+      background: linear-gradient(90deg, transparent, var(--color-border-specular), transparent);
+      opacity: 0.9;
+      z-index: 2;
+    }
+
+    /* Layer 2: Radial surface spotlight */
+    .card-spotlight {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: var(--spot-o);
+      transition: opacity 220ms var(--ease-snappy);
+      background: radial-gradient(320px circle at var(--mx) var(--my), var(--glass-spotlight), transparent 72%);
+      z-index: 1;
+    }
+
+    /* Layer 3: Reactive border glow ring using mask-composite: exclude */
+    .card-border-glow {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1px;
+      pointer-events: none;
+      opacity: var(--spot-o);
+      transition: opacity 220ms var(--ease-snappy);
+      background: radial-gradient(240px circle at var(--mx) var(--my), var(--color-border-specular), transparent 70%);
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+      z-index: 3;
+    }
+
+    .card-content {
+      position: relative;
+      z-index: 4;
+    }
+
+    /* Grids */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 16px;
+    }
+
+    .three-col {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    @media (max-width: 1080px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .two-col { grid-template-columns: 1fr; }
+      .three-col { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 720px) {
+      .sidebar { display: none; }
+      .main { padding: 16px; }
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+
+    /* KPI Cards & RollingNumber Odometer */
+    .kpi-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: rgb(var(--rgb-text-secondary));
+      font-weight: 500;
+      margin-bottom: 10px;
+    }
+
+    .kpi-value {
+      font-family: var(--font-display);
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+    }
+
+    .kpi-unit {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 500;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    .kpi-meta {
+      margin-top: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    .rolling-number {
+      display: inline-flex;
+      align-items: center;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.15em;
+    }
+
+    .rolling-digit-slot {
+      position: relative;
+      display: inline-block;
+      height: 1.15em;
+      width: 0.62em;
+      overflow: hidden;
+      text-align: center;
+    }
+
+    .rolling-digit-strip {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      display: flex;
+      flex-direction: column;
+      transition: transform 420ms cubic-bezier(0.22, 1.15, 0.36, 1);
+      will-change: transform;
+    }
+
+    html.reduce-motion .rolling-digit-strip {
+      transition: none;
+    }
+
+    .rolling-digit-strip span {
+      height: 1.15em;
+      line-height: 1.15em;
+      display: block;
+    }
+
+    .rolling-sep {
+      display: inline-block;
+      height: 1.15em;
+      line-height: 1.15em;
+      padding: 0 0.03em;
+    }
+
+    /* Status pills (strictly muted semantic colors) */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      border: 1px solid var(--color-border-primary);
+      background: rgba(var(--rgb-bg-tertiary) / 0.6);
+      color: rgb(var(--rgb-text-secondary));
+    }
+
+    .pill-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: currentColor;
+    }
+
+    .pill.ok {
+      background: var(--status-ok-bg);
+      color: var(--status-ok-fg);
+      border-color: var(--status-ok-border);
+    }
+
+    .pill.warn {
+      background: var(--status-warn-bg);
+      color: var(--status-warn-fg);
+      border-color: var(--status-warn-border);
+    }
+
+    .pill.err {
+      background: var(--status-err-bg);
+      color: var(--status-err-fg);
+      border-color: var(--status-err-border);
+    }
+
+    /* Section Header inside Cards */
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .section-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    /* PointerEvent Slider (ZERO transition while dragging!) */
+    .slider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .slider-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .slider-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: rgb(var(--rgb-text-primary));
+    }
+
+    .slider-badge {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 7px;
+      background: rgba(var(--rgb-accent-primary) / 0.08);
+      border: 1px solid var(--color-border-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .og-slider {
+      position: relative;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+    }
+
+    .og-slider-track {
+      position: relative;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(var(--rgb-text-primary) / 0.12);
+      overflow: hidden;
+    }
+
+    .og-slider-fill {
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      border-radius: 999px;
+      background: var(--color-accent-primary);
+      transition: width 140ms var(--ease-snappy);
+    }
+
+    .og-slider-thumb {
+      position: absolute;
+      top: 50%;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: var(--color-accent-primary);
+      border: 2px solid rgb(var(--rgb-bg-elevated));
+      box-shadow: var(--shadow-accent-glow);
+      transform: translate(-50%, -50%);
+      transition: left 140ms var(--ease-snappy), transform 140ms var(--ease-snappy);
+      pointer-events: none;
+    }
+
+    .og-slider.dragging .og-slider-fill,
+    .og-slider.dragging .og-slider-thumb {
+      transition: none !important;
+    }
+
+    .og-slider.dragging .og-slider-thumb {
+      transform: translate(-50%, -50%) scale(1.16);
+    }
+
+    /* Toggle Switch */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--color-border-primary);
+    }
+
+    .switch-row:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    .switch-info strong {
+      display: block;
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .switch-info span {
+      display: block;
+      font-size: 12px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    .og-switch {
+      position: relative;
+      width: 42px;
+      height: 24px;
+      border-radius: 999px;
+      border: 1px solid var(--color-border-secondary);
+      background: rgba(var(--rgb-text-primary) / 0.1);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 200ms var(--ease-snappy), border-color 200ms var(--ease-snappy);
+    }
+
+    .og-switch::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: rgb(var(--rgb-text-primary));
+      transition: transform 220ms var(--ease-snappy), background 200ms var(--ease-snappy);
+    }
+
+    .og-switch[aria-checked="true"] {
+      background: var(--color-accent-primary);
+      border-color: var(--color-accent-primary);
+    }
+
+    .og-switch[aria-checked="true"]::after {
+      transform: translateX(18px);
+      background: rgb(var(--rgb-text-inverse));
+    }
+
+    /* Portal Dropdown Menu (z-50 at body level so overflow-hidden never clips) */
+    #portal-dropdown {
+      position: fixed;
+      z-index: 60;
+      min-width: 190px;
+      padding: 6px;
+      border-radius: 13px;
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+      pointer-events: none;
+      transition: opacity 150ms var(--ease-snappy), transform 150ms var(--ease-snappy);
+    }
+
+    #portal-dropdown.open {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+
+    .dropdown-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: rgb(var(--rgb-text-secondary));
+      font-family: var(--font-sans);
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 140ms var(--ease-snappy), color 140ms var(--ease-snappy);
+    }
+
+    .dropdown-item:hover {
+      background: rgba(var(--rgb-accent-primary) / 0.08);
+      color: rgb(var(--rgb-text-primary));
+    }
+
+    .dropdown-item.selected {
+      color: rgb(var(--rgb-text-primary));
+      font-weight: 600;
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 80;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: var(--color-bg-overlay);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 200ms var(--ease-snappy);
+    }
+
+    .modal-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 520px;
+      border-radius: 20px;
+      padding: 24px;
+      transform: translateY(12px) scale(0.96);
+      transition: transform 240ms var(--ease-snappy);
+    }
+
+    .modal-backdrop.open .modal-dialog {
+      transform: translateY(0) scale(1);
+    }
+
+    /* Tokens & Checklist */
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .swatch {
+      border-radius: 12px;
+      border: 1px solid var(--color-border-primary);
+      padding: 10px;
+      background: rgba(var(--rgb-bg-secondary) / 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .swatch-chip {
+      height: 36px;
+      border-radius: 8px;
+      border: 1px solid var(--color-border-secondary);
+    }
+
+    .swatch-name {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgb(var(--rgb-text-primary));
+    }
+
+    .swatch-val {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    .check-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .check-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--color-border-primary);
+      background: rgba(var(--rgb-bg-tertiary) / 0.42);
+      font-size: 13px;
+    }
+
+    .check-item code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgb(var(--rgb-text-muted));
+    }
+
+    /* Typography showcase */
+    .type-row {
+      padding: 12px 0;
+      border-bottom: 1px solid var(--color-border-primary);
+    }
+
+    .type-row:last-child {
+      border-bottom: none;
+    }
+
+    .type-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgb(var(--rgb-text-muted));
+      margin-bottom: 4px;
+    }
+
+    .view-panel {
+      display: none;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .view-panel.active {
+      display: flex;
+    }
+  </style>
+</head>
+<body>
+  <!-- z-0 Ambient Particle Canvas -->
+  <canvas id="ambient-canvas" aria-hidden="true"></canvas>
+
+  <!-- z-0 Behind-the-Glass ASCII Backdrop -->
+  <div id="ascii-backdrop" aria-hidden="true">
+    <pre id="ascii-art">        .::---===++++===---::.
+     .-=+*#%@@@@@@@@@@@@%#*+=-.
+   :=#%@@@@@%#*+=--=+*#%@@@@@%#=:
+  =#@@@%*=-.            .-=*%@@@#=
+ *@@@+:    .:-=++**++=-:.    :+@@@*
+#@@%:   .-*#%@@@@@@@@@@%#*-.   :%@@#
+@@@:   =%@@@%*+=----=+*%@@@%=   :@@@
+@@%   +@@@*:   .::::.   :*@@@+   %@@
+@@%   @@@+   :+%@@@@%+:   +@@@   %@@
+@@@:  *@@#   *@@@@@@@@*   #@@*  :@@@
+#@@%:  +%@%=.:*@@@@@@*:.=%@%+  :%@@#
+ *@@@+:  :=*#+-:----:-+#*=:  :+@@@*
+  =#@@@%*=-.            .-=*%@@@#=
+   :=#%@@@@@%#*+=--=+*#%@@@@@%#=:
+     .-=+*#%@@@@@@@@@@@@%#*+=-.
+        .::---===++++===---::.</pre>
+  </div>
+
+  <!-- z-10 Application Shell -->
+  <div class="app-shell">
+    <!-- Collapsible Frosted Sidebar -->
+    <aside id="sidebar" class="sidebar glass" aria-label="Навигация">
+      <div class="sidebar-brand">
+        <div class="brand-mark">
+          <div class="brand-cube">OG</div>
+          <div class="brand-text">
+            <span class="brand-title">Obsidian Glass</span>
+            <span class="brand-sub">Design Test Lab</span>
+          </div>
+        </div>
+        <button id="sidebar-toggle" class="icon-btn" title="Свернуть панель" aria-label="Свернуть панель">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <rect x="3" y="3" width="18" height="18" rx="3" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <span class="sidebar-search-icon">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M21 21l-4.3-4.3" />
+          </svg>
+        </span>
+        <input id="sidebar-filter" class="sidebar-search" type="text" placeholder="Быстрый фильтр..." />
+      </div>
+
+      <nav class="nav-list" id="sidebar-nav">
+        <button class="nav-item active" data-view="overview">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span class="nav-label">Обзор системы</span>
+        </button>
+        <button class="nav-item" data-view="controls">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="4" y1="8" x2="20" y2="8"/><circle cx="9" cy="8" r="2.5" fill="currentColor"/><line x1="4" y1="16" x2="20" y2="16"/><circle cx="15" cy="16" r="2.5" fill="currentColor"/></svg>
+          <span class="nav-label">Слайдеры и UI</span>
+        </button>
+        <button class="nav-item" data-view="tokens">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          <span class="nav-label">Токены и шрифты</span>
+        </button>
+        <button class="nav-item" data-view="checklist">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span class="nav-label">Чек-лист</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-details">
+          <div class="telemetry-row">
+            <span><span class="telemetry-dot"></span>Canvas RAF</span>
+            <span id="sidebar-fps">60 FPS</span>
+          </div>
+          <div class="telemetry-row" style="margin-top: 6px;">
+            <span>Активная тема</span>
+            <span id="sidebar-theme-label">System</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main">
+      <!-- Header + Uniform h-10 Toolbar -->
+      <header class="header">
+        <div>
+          <h1 class="header-title">Obsidian Glass UI</h1>
+          <p class="header-sub">Интерактивный полигон монохромного пространственного дизайна: 3D-стекло, одометры, слайдеры и live-тема.</p>
+        </div>
+
+        <div class="toolbar">
+          <div class="search-box">
+            <span class="search-ic">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M21 21l-4.3-4.3" />
+              </svg>
+            </span>
+            <input id="toolbar-search" type="text" placeholder="Поиск компонента..." />
+          </div>
+
+          <button id="dropdown-trigger" class="btn" aria-haspopup="menu" aria-expanded="false">
+            <span id="dropdown-label">Фильтр: Все</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+
+          <div class="segmented" id="theme-switcher" role="tablist" aria-label="Тема оформления">
+            <div class="segmented-indicator" id="theme-indicator"></div>
+            <button data-theme="system" class="active">System</button>
+            <button data-theme="dark">Dark</button>
+            <button data-theme="light">Light</button>
+          </div>
+
+          <button id="open-modal-btn" class="btn btn-primary">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="4"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+            <span>Модалка</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: Overview -->
+      <section id="view-overview" class="view-panel active">
+        <!-- KPI Cards with InteractiveGlassCard + RollingNumber -->
+        <div class="kpi-grid">
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label">
+                <span>Частота Canvas</span>
+                <span class="pill ok"><span class="pill-dot"></span>Live</span>
+              </div>
+              <div class="kpi-value">
+                <span id="kpi-fps" class="rolling-number"></span>
+                <span class="kpi-unit">FPS</span>
+              </div>
+              <div class="kpi-meta">requestAnimationFrame • без лимита</div>
+            </div>
+          </article>
+
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label">
+                <span>Выделенная память</span>
+                <span class="pill warn"><span class="pill-dot"></span>Load</span>
+              </div>
+              <div class="kpi-value">
+                <span id="kpi-ram" class="rolling-number"></span>
+                <span class="kpi-unit">MB</span>
+              </div>
+              <div class="kpi-meta">Динамический RollingNumber</div>
+            </div>
+          </article>
+
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label">
+                <span>Размытие стекла</span>
+                <span class="pill">CSS</span>
+              </div>
+              <div class="kpi-value">
+                <span id="kpi-blur" class="rolling-number"></span>
+                <span class="kpi-unit">px</span>
+              </div>
+              <div class="kpi-meta">backdrop-filter saturate(140%)</div>
+            </div>
+          </article>
+
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label">
+                <span>Счётчик событий</span>
+                <span class="pill err"><span class="pill-dot"></span>Delta</span>
+              </div>
+              <div class="kpi-value">
+                <span id="kpi-events" class="rolling-number"></span>
+                <span class="kpi-unit">ops</span>
+              </div>
+              <div class="kpi-meta">Выравнивание разрядов справа</div>
+            </div>
+          </article>
+        </div>
+
+        <div class="two-col">
+          <!-- Interactive Physics & Sliders Panel -->
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="section-head">
+                <div>
+                  <h2 class="section-title">Живая настройка стекла</h2>
+                  <p class="section-sub">Слайдеры на PointerEvent + setPointerCapture без CSS-transition при перетаскивании</p>
+                </div>
+                <button id="randomize-kpi-btn" class="btn btn-sm">Обновить KPI</button>
+              </div>
+
+              <div class="slider-group">
+                <div>
+                  <div class="slider-header">
+                    <span class="slider-label">Сила размытия (backdrop-blur)</span>
+                    <span class="slider-badge"><span id="val-blur" class="rolling-number"></span>px</span>
+                  </div>
+                  <div class="og-slider" data-min="4" data-max="36" data-step="1" data-value="18" id="slider-blur">
+                    <div class="og-slider-track"><div class="og-slider-fill"></div></div>
+                    <div class="og-slider-thumb"></div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="slider-header">
+                    <span class="slider-label">Макс. наклон карточки (3D Tilt)</span>
+                    <span class="slider-badge"><span id="val-tilt" class="rolling-number"></span>°</span>
+                  </div>
+                  <div class="og-slider" data-min="0" data-max="6" data-step="1" data-value="5" id="slider-tilt">
+                    <div class="og-slider-track"><div class="og-slider-fill"></div></div>
+                    <div class="og-slider-thumb"></div>
+                  </div>
+                </div>
+
+                <div>
+                  <div class="slider-header">
+                    <span class="slider-label">Прозрачность ASCII-фона</span>
+                    <span class="slider-badge"><span id="val-ascii" class="rolling-number"></span>%</span>
+                  </div>
+                  <div class="og-slider" data-min="0" data-max="45" data-step="1" data-value="22" id="slider-ascii">
+                    <div class="og-slider-track"><div class="og-slider-fill"></div></div>
+                    <div class="og-slider-thumb"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Switches & Status Pills -->
+          <article class="glass-card tilt-card">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="section-head">
+                <div>
+                  <h2 class="section-title">Поведение и статусы</h2>
+                  <p class="section-sub">Цветные бейджи только для семантических статусов</p>
+                </div>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-info">
+                  <strong>Reduce Motion</strong>
+                  <span>Отключает 3D-наклон и пружины одометра</span>
+                </div>
+                <button id="toggle-motion" class="og-switch" role="switch" aria-checked="false" aria-label="Reduce Motion"></button>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-info">
+                  <strong>ASCII-слой за стеклом</strong>
+                  <span>Моноширинный фон с blur(1px)</span>
+                </div>
+                <button id="toggle-ascii" class="og-switch" role="switch" aria-checked="true" aria-label="ASCII слой"></button>
+              </div>
+
+              <div class="switch-row">
+                <div class="switch-info">
+                  <strong>Авто-телеметрия KPI</strong>
+                  <span>Обновление одометров каждые 2.5 сек</span>
+                </div>
+                <button id="toggle-telemetry" class="og-switch" role="switch" aria-checked="true" aria-label="Авто-телеметрия"></button>
+              </div>
+
+              <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:16px;">
+                <span class="pill ok"><span class="pill-dot"></span>Running</span>
+                <span class="pill warn"><span class="pill-dot"></span>Pending</span>
+                <span class="pill err"><span class="pill-dot"></span>Error</span>
+                <span class="pill">Monochrome Accent</span>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- Component Demo Cards (filterable via search/dropdown) -->
+        <div class="three-col" id="component-grid">
+          <article class="glass-card tilt-card demo-card" data-category="interaction" data-search="interactiveglasscard 3d tilt spotlight specular border">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label"><span>InteractiveGlassCard</span><span class="pill">3D Tilt</span></div>
+              <h3 class="section-title" style="margin-bottom:6px;">Вдавливание под курсором</h3>
+              <p class="section-sub" style="line-height:1.5;">
+                Наклоняется внутрь навстречу указателю (0..6°), включает 1px верхний блик, радиальный прожектор и контурное свечение через <code>mask-composite: exclude</code>.
+              </p>
+            </div>
+          </article>
+
+          <article class="glass-card tilt-card demo-card" data-category="data" data-search="rollingnumber odometer numbers tabular-nums">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label"><span>RollingNumber</span><span class="pill">Data</span></div>
+              <h3 class="section-title" style="margin-bottom:6px;">Механический одометр</h3>
+              <p class="section-sub" style="line-height:1.5; margin-bottom:12px;">
+                Барабаны цифр <code>0..9</code> с привязкой разрядов справа — при добавлении старшей цифры младшие не прыгают.
+              </p>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <button class="btn btn-sm" id="odo-dec">-137</button>
+                <button class="btn btn-sm btn-primary" id="odo-inc">+1000</button>
+              </div>
+            </div>
+          </article>
+
+          <article class="glass-card tilt-card demo-card" data-category="layout" data-search="portal dropdown menu z-50 overflow-hidden modal">
+            <div class="card-spotlight"></div>
+            <div class="card-border-glow"></div>
+            <div class="card-content">
+              <div class="kpi-label"><span>Portal Popover</span><span class="pill">Layout</span></div>
+              <h3 class="section-title" style="margin-bottom:6px;">Меню без обрезки</h3>
+              <p class="section-sub" style="line-height:1.5;">
+                Выпадающее меню в тулбаре рендерится поверх документа (<code>z-60</code>), поэтому <code>overflow: hidden</code> на стеклянных карточках его никогда не обрезает.
+              </p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Controls -->
+      <section id="view-controls" class="view-panel">
+        <article class="glass-card tilt-card">
+          <div class="card-spotlight"></div>
+          <div class="card-border-glow"></div>
+          <div class="card-content">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Лаборатория кнопок и состояний</h2>
+                <p class="section-sub">Чистый монохромный акцент: #FFFFFF в Dark Mode и #0A0A0C в Light Mode</p>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+              <button class="btn btn-primary">Primary Action</button>
+              <button class="btn">Secondary Glass</button>
+              <button class="btn btn-sm btn-primary">Compact Primary</button>
+              <button class="btn btn-sm">Compact Ghost</button>
+              <button class="btn" disabled style="opacity:0.45; cursor:not-allowed;">Disabled</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="glass-card tilt-card">
+          <div class="card-spotlight"></div>
+          <div class="card-border-glow"></div>
+          <div class="card-content">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Тест одометра (ручной шаг)</h2>
+                <p class="section-sub">Проверьте переход через разряды 9 → 10 → 100 → 1000</p>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:16px;">
+              <div class="kpi-value" style="font-size:44px;">
+                <span id="lab-odo" class="rolling-number"></span>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                <button class="btn btn-sm" data-odo-set="9">9</button>
+                <button class="btn btn-sm" data-odo-set="42">42</button>
+                <button class="btn btn-sm" data-odo-set="999">999</button>
+                <button class="btn btn-sm" data-odo-set="1024">1024</button>
+                <button class="btn btn-sm btn-primary" data-odo-set="12840">12840</button>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- VIEW 3: Tokens & Typography -->
+      <section id="view-tokens" class="view-panel">
+        <article class="glass-card tilt-card">
+          <div class="card-spotlight"></div>
+          <div class="card-border-glow"></div>
+          <div class="card-content">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Цветовые токены активной темы</h2>
+                <p class="section-sub">Переключите System / Dark / Light, чтобы проверить контраст</p>
+              </div>
+            </div>
+            <div class="swatch-grid">
+              <div class="swatch">
+                <div class="swatch-chip" style="background:rgb(var(--rgb-bg-primary));"></div>
+                <div class="swatch-name">--rgb-bg-primary</div>
+                <div class="swatch-val">Obsidian / Alabaster</div>
+              </div>
+              <div class="swatch">
+                <div class="swatch-chip" style="background:var(--glass-bg);"></div>
+                <div class="swatch-name">--glass-bg</div>
+                <div class="swatch-val">Frosted surface</div>
+              </div>
+              <div class="swatch">
+                <div class="swatch-chip" style="background:var(--color-accent-primary);"></div>
+                <div class="swatch-name">--color-accent-primary</div>
+                <div class="swatch-val">Pure monochrome</div>
+              </div>
+              <div class="swatch">
+                <div class="swatch-chip" style="background:rgb(var(--rgb-text-secondary));"></div>
+                <div class="swatch-name">--rgb-text-secondary</div>
+                <div class="swatch-val">Readable body</div>
+              </div>
+              <div class="swatch">
+                <div class="swatch-chip" style="background:var(--color-border-secondary);"></div>
+                <div class="swatch-name">--color-border-secondary</div>
+                <div class="swatch-val">Hairline edge</div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article class="glass-card tilt-card">
+          <div class="card-spotlight"></div>
+          <div class="card-border-glow"></div>
+          <div class="card-content">
+            <h2 class="section-title" style="margin-bottom:8px;">Типографика</h2>
+            <div class="type-row">
+              <div class="type-meta">Space Grotesk • Display 700</div>
+              <div style="font-family:var(--font-display); font-size:28px; font-weight:700; letter-spacing:-0.03em;">
+                Пространственный монохромный интерфейс
+              </div>
+            </div>
+            <div class="type-row">
+              <div class="type-meta">Inter • UI Sans 400–600</div>
+              <div style="font-family:var(--font-sans); font-size:15px; color:rgb(var(--rgb-text-secondary));">
+                Чёткий контраст, ровная высота тулбаров (h-10) и плавная обратная связь на каждом действии.
+              </div>
+            </div>
+            <div class="type-row">
+              <div class="type-meta">JetBrains Mono • Telemetry & tabular-nums</div>
+              <div style="font-family:var(--font-mono); font-size:14px;">
+                0123456789  |  blur(18px) saturate(140%)  |  --ease-snappy
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- VIEW 4: Checklist -->
+      <section id="view-checklist" class="view-panel">
+        <article class="glass-card tilt-card">
+          <div class="card-spotlight"></div>
+          <div class="card-border-glow"></div>
+          <div class="card-content">
+            <div class="section-head">
+              <div>
+                <h2 class="section-title">Verification Checklist (из SKILL.md)</h2>
+                <p class="section-sub">Проверка ключевых требований Obsidian Glass UI</p>
+              </div>
+            </div>
+            <div class="check-list">
+              <div class="check-item">
+                <span>1. Тема по умолчанию <code>system</code> реагирует на OS <code>prefers-color-scheme</code></span>
+                <span class="pill ok"><span class="pill-dot"></span>OK</span>
+              </div>
+              <div class="check-item">
+                <span>2. Оба режима (Alabaster Light и Obsidian Dark) используют чистый монохромный акцент</span>
+                <span class="pill ok"><span class="pill-dot"></span>OK</span>
+              </div>
+              <div class="check-item">
+                <span>3. Ни одна карточка с <code>overflow: hidden</code> не обрезает выпадающее меню</span>
+                <span class="pill ok"><span class="pill-dot"></span>OK</span>
+              </div>
+              <div class="check-item">
+                <span>4. High-FPS <code>requestAnimationFrame</code> не вызывает re-render в цикле</span>
+                <span class="pill ok"><span class="pill-dot"></span>OK</span>
+              </div>
+              <div class="check-item">
+                <span>5. <code>PointerEvent</code> слайдеры отключают CSS transition во время перетаскивания</span>
+                <span class="pill ok"><span class="pill-dot"></span>OK</span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- Portal Dropdown (rendered at body level, z-60) -->
+  <div id="portal-dropdown" class="glass-strong" role="menu">
+    <button class="dropdown-item selected" data-filter="all"><span>Все компоненты</span><span>•</span></button>
+    <button class="dropdown-item" data-filter="interaction"><span>Интерактивность</span><span></span></button>
+    <button class="dropdown-item" data-filter="data"><span>Данные и числа</span><span></span></button>
+    <button class="dropdown-item" data-filter="layout"><span>Слои и порталы</span><span></span></button>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog glass-strong">
+      <div class="section-head">
+        <div>
+          <h2 id="modal-title" class="section-title">Модальное окно Obsidian Glass</h2>
+          <p class="section-sub">Backdrop blur + scale/fade вход без лишнего визуального шума</p>
+        </div>
+        <button id="close-modal-btn" class="icon-btn" aria-label="Закрыть">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <p style="font-size:14px; line-height:1.6; color:rgb(var(--rgb-text-secondary)); margin:0 0 20px;">
+        Это демонстрация оверлея из спецификации <strong>Obsidian Glass UI</strong>. Основное действие всегда выполнено в монохромном акценте, а фоновый контент мягко размыт.
+      </p>
+      <div style="display:flex; justify-content:flex-end; gap:10px;">
+        <button id="modal-cancel-btn" class="btn">Отмена</button>
+        <button id="modal-confirm-btn" class="btn btn-primary">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
+
+      // ---------------------------------------------------------------
+      // 1. Theme Manager (System default + live OS listener)
+      // ---------------------------------------------------------------
+      let themePref = 'system';
+      const themeSwitcher = document.getElementById('theme-switcher');
+      const themeIndicator = document.getElementById('theme-indicator');
+      const sidebarThemeLabel = document.getElementById('sidebar-theme-label');
+
+      function applyTheme() {
+        const isDark = themePref === 'system' ? mqDark.matches : themePref === 'dark';
+        root.classList.toggle('dark', isDark);
+        sidebarThemeLabel.textContent = themePref === 'system'
+          ? `System (${isDark ? 'Dark' : 'Light'})`
+          : (isDark ? 'Dark' : 'Light');
+
+        // Keep ASCII slider in sync with default opacity only on explicit switch if needed
+        const buttons = themeSwitcher.querySelectorAll('button');
+        buttons.forEach((btn) => {
+          const active = btn.dataset.theme === themePref;
+          btn.classList.toggle('active', active);
+          if (active) {
+            themeIndicator.style.width = `${btn.offsetWidth}px`;
+            themeIndicator.style.transform = `translateX(${btn.offsetLeft - 3}px)`;
+          }
+        });
+      }
+
+      themeSwitcher.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-theme]');
+        if (!btn) return;
+        themePref = btn.dataset.theme;
+        applyTheme();
+      });
+      mqDark.addEventListener('change', () => {
+        if (themePref === 'system') applyTheme();
+      });
+      window.addEventListener('resize', applyTheme);
+
+      // ---------------------------------------------------------------
+      // 2. RollingNumber (Mechanical odometer keyed from the right)
+      // ---------------------------------------------------------------
+      function createRollingNumber(el, initialValue = 0) {
+        const slots = new Map();
+
+        function makeDigitSlot(key) {
+          const slot = document.createElement('span');
+          slot.className = 'rolling-digit-slot';
+          slot.dataset.key = key;
+          const strip = document.createElement('span');
+          strip.className = 'rolling-digit-strip';
+          for (let d = 0; d <= 9; d++) {
+            const s = document.createElement('span');
+            s.textContent = String(d);
+            strip.appendChild(s);
+          }
+          slot.appendChild(strip);
+          return { slot, strip };
+        }
+
+        function setValue(val) {
+          const str = String(Math.round(val));
+          const len = str.length;
+          const nextKeys = new Set();
+          const frag = [];
+
+          for (let i = 0; i < len; i++) {
+            const ch = str[i];
+            const placeFromRight = len - 1 - i;
+            const key = `p${placeFromRight}`;
+            nextKeys.add(key);
+
+            if (/\d/.test(ch)) {
+              let entry = slots.get(key);
+              if (!entry || !entry.isDigit) {
+                const created = makeDigitSlot(key);
+                entry = { el: created.slot, strip: created.strip, isDigit: true };
+                slots.set(key, entry);
+              }
+              entry.strip.style.transform = `translateY(${-Number(ch) * 10}%)`;
+              frag.push(entry.el);
+            } else {
+              let entry = slots.get(key);
+              if (!entry || entry.isDigit) {
+                const sep = document.createElement('span');
+                sep.className = 'rolling-sep';
+                sep.textContent = ch;
+                entry = { el: sep, isDigit: false };
+                slots.set(key, entry);
+              } else {
+                entry.el.textContent = ch;
+              }
+              frag.push(entry.el);
+            }
+          }
+
+          for (const [k, entry] of slots.entries()) {
+            if (!nextKeys.has(k)) {
+              entry.el.remove();
+              slots.delete(k);
+            }
+          }
+
+          // Reorder minimally
+          frag.forEach((node, idx) => {
+            if (el.children[idx] !== node) {
+              el.insertBefore(node, el.children[idx] || null);
+            }
+          });
+        }
+
+        setValue(initialValue);
+        return { setValue };
+      }
+
+      const odoFps = createRollingNumber(document.getElementById('kpi-fps'), 60);
+      const odoRam = createRollingNumber(document.getElementById('kpi-ram'), 2048);
+      const odoBlur = createRollingNumber(document.getElementById('kpi-blur'), 18);
+      const odoEvents = createRollingNumber(document.getElementById('kpi-events'), 4280);
+      const odoValBlur = createRollingNumber(document.getElementById('val-blur'), 18);
+      const odoValTilt = createRollingNumber(document.getElementById('val-tilt'), 5);
+      const odoValAscii = createRollingNumber(document.getElementById('val-ascii'), 22);
+      const odoLab = createRollingNumber(document.getElementById('lab-odo'), 1024);
+
+      let eventCount = 4280;
+      let ramValue = 2048;
+      let labValue = 1024;
+      let maxTiltDeg = 5;
+      let reduceMotion = false;
+
+      document.getElementById('odo-inc').addEventListener('click', () => {
+        eventCount += 1000;
+        odoEvents.setValue(eventCount);
+      });
+      document.getElementById('odo-dec').addEventListener('click', () => {
+        eventCount = Math.max(0, eventCount - 137);
+        odoEvents.setValue(eventCount);
+      });
+      document.getElementById('randomize-kpi-btn').addEventListener('click', () => {
+        ramValue = 1024 + Math.floor(Math.random() * 6144);
+        eventCount += Math.floor(Math.random() * 900) + 120;
+        odoRam.setValue(ramValue);
+        odoEvents.setValue(eventCount);
+      });
+      document.querySelectorAll('[data-odo-set]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          labValue = Number(btn.dataset.odoSet);
+          odoLab.setValue(labValue);
+        });
+      });
+
+      // ---------------------------------------------------------------
+      // 3. Smooth PointerEvent Sliders (zero transition while dragging)
+      // ---------------------------------------------------------------
+      function bindSlider(el, onChange) {
+        const min = Number(el.dataset.min);
+        const max = Number(el.dataset.max);
+        const step = Number(el.dataset.step || 1);
+        const fill = el.querySelector('.og-slider-fill');
+        const thumb = el.querySelector('.og-slider-thumb');
+        let value = Number(el.dataset.value);
+
+        function render(v) {
+          const pct = ((v - min) / (max - min)) * 100;
+          fill.style.width = `${pct}%`;
+          thumb.style.left = `${pct}%`;
+        }
+
+        function computeFromClientX(clientX, snap) {
+          const rect = el.getBoundingClientRect();
+          const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+          let v = min + ratio * (max - min);
+          if (snap) v = Math.round(v / step) * step;
+          value = Math.min(max, Math.max(min, v));
+          render(value);
+          onChange(Math.round(value));
+        }
+
+        el.addEventListener('pointerdown', (e) => {
+          el.classList.add('dragging');
+          el.setPointerCapture(e.pointerId);
+          computeFromClientX(e.clientX, false);
+        });
+
+        el.addEventListener('pointermove', (e) => {
+          if (!el.classList.contains('dragging')) return;
+          computeFromClientX(e.clientX, false);
+        });
+
+        const endDrag = (e) => {
+          if (!el.classList.contains('dragging')) return;
+          el.classList.remove('dragging');
+          computeFromClientX(e.clientX, true);
+        };
+        el.addEventListener('pointerup', endDrag);
+        el.addEventListener('pointercancel', endDrag);
+
+        render(value);
+      }
+
+      bindSlider(document.getElementById('slider-blur'), (v) => {
+        root.style.setProperty('--blur-amount', `${v}px`);
+        odoBlur.setValue(v);
+        odoValBlur.setValue(v);
+      });
+
+      bindSlider(document.getElementById('slider-tilt'), (v) => {
+        maxTiltDeg = Math.min(6, Math.max(0, v));
+        odoValTilt.setValue(maxTiltDeg);
+      });
+
+      bindSlider(document.getElementById('slider-ascii'), (v) => {
+        root.style.setProperty('--ascii-opacity', String((v / 100).toFixed(2)));
+        odoValAscii.setValue(v);
+      });
+
+      // ---------------------------------------------------------------
+      // 4. Cursor-depressed 3D Tilt Cards (no React re-renders, RAF smoothed)
+      // ---------------------------------------------------------------
+      const tiltCards = Array.from(document.querySelectorAll('.tilt-card')).map((el) => {
+        const state = {
+          el,
+          tx: 0, ty: 0,
+          rx: 0, ry: 0,
+          hover: false,
+        };
+
+        el.addEventListener('pointermove', (e) => {
+          const rect = el.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const y = e.clientY - rect.top;
+          const nx = (x / rect.width - 0.5) * 2;
+          const ny = (y / rect.height - 0.5) * 2;
+
+          el.style.setProperty('--mx', `${x}px`);
+          el.style.setProperty('--my', `${y}px`);
+          el.style.setProperty('--spot-o', '1');
+
+          state.hover = true;
+          // Tilt INTO the cursor
+          state.tx = ny * maxTiltDeg;
+          state.ty = -nx * maxTiltDeg;
+        });
+
+        el.addEventListener('pointerleave', () => {
+          state.hover = false;
+          state.tx = 0;
+          state.ty = 0;
+          el.style.setProperty('--spot-o', '0');
+        });
+
+        return state;
+      });
+
+      // ---------------------------------------------------------------
+      // 5. High-FPS Behind-the-Glass Ambient Canvas + ASCII Drift + FPS meter
+      // ---------------------------------------------------------------
+      const canvas = document.getElementById('ambient-canvas');
+      const ctx = canvas.getContext('2d');
+      const asciiArt = document.getElementById('ascii-art');
+      const sidebarFps = document.getElementById('sidebar-fps');
+
+      let cw = window.innerWidth;
+      let ch = window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      function resizeCanvas() {
+        cw = window.innerWidth;
+        ch = window.innerHeight;
+        canvas.width = Math.floor(cw * dpr);
+        canvas.height = Math.floor(ch * dpr);
+        canvas.style.width = `${cw}px`;
+        canvas.style.height = `${ch}px`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      resizeCanvas();
+      window.addEventListener('resize', resizeCanvas);
+
+      const pointer = { x: cw * 0.5, y: ch * 0.5, active: false };
+      window.addEventListener('pointermove', (e) => {
+        pointer.x = e.clientX;
+        pointer.y = e.clientY;
+        pointer.active = true;
+      }, { passive: true });
+      window.addEventListener('pointerleave', () => { pointer.active = false; });
+
+      const particles = Array.from({ length: 48 }, () => ({
+        x: Math.random() * cw,
+        y: Math.random() * ch,
+        vx: (Math.random() - 0.5) * 0.35,
+        vy: (Math.random() - 0.5) * 0.35,
+        r: 1.2 + Math.random() * 1.8,
+        a: 0.16 + Math.random() * 0.28,
+      }));
+
+      let frames = 0;
+      let lastFpsTs = performance.now();
+      let startTs = lastFpsTs;
+
+      function tick(now) {
+        const t = (now - startTs) * 0.001;
+        frames++;
+        if (now - lastFpsTs >= 650) {
+          const fps = Math.min(240, Math.round((frames * 1000) / (now - lastFpsTs)));
+          odoFps.setValue(fps);
+          sidebarFps.textContent = `${fps} FPS`;
+          frames = 0;
+          lastFpsTs = now;
+        }
+
+        // Smooth 3D card springs
+        for (const c of tiltCards) {
+          if (reduceMotion) {
+            c.rx = 0;
+            c.ry = 0;
+            c.el.style.transform = '';
+            continue;
+          }
+          c.rx += (c.tx - c.rx) * 0.16;
+          c.ry += (c.ty - c.ry) * 0.16;
+          if (Math.abs(c.rx) > 0.01 || Math.abs(c.ry) > 0.01) {
+            c.el.style.transform = `perspective(950px) rotateX(${c.rx.toFixed(2)}deg) rotateY(${c.ry.toFixed(2)}deg)`;
+          } else if (!c.hover) {
+            c.el.style.transform = '';
+          }
+        }
+
+        // Ambient particles
+        ctx.clearRect(0, 0, cw, ch);
+        const isDark = root.classList.contains('dark');
+        const rgb = isDark ? '255,255,255' : '12,12,16';
+
+        // Soft cursor halo
+        if (pointer.active && !reduceMotion) {
+          const grad = ctx.createRadialGradient(pointer.x, pointer.y, 0, pointer.x, pointer.y, 260);
+          grad.addColorStop(0, `rgba(${rgb}, ${isDark ? 0.065 : 0.045})`);
+          grad.addColorStop(1, `rgba(${rgb}, 0)`);
+          ctx.fillStyle = grad;
+          ctx.fillRect(pointer.x - 260, pointer.y - 260, 520, 520);
+        }
+
+        for (const p of particles) {
+          if (!reduceMotion) {
+            p.x += p.vx;
+            p.y += p.vy;
+            if (p.x < -10) p.x = cw + 10;
+            if (p.x > cw + 10) p.x = -10;
+            if (p.y < -10) p.y = ch + 10;
+            if (p.y > ch + 10) p.y = -10;
+          }
+          const dx = p.x - pointer.x;
+          const dy = p.y - pointer.y;
+          const dist = Math.hypot(dx, dy);
+          const boost = pointer.active && dist < 180 ? (1 - dist / 180) * 0.45 : 0;
+
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r + boost * 1.4, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${rgb}, ${Math.min(0.85, p.a + boost)})`;
+          ctx.fill();
+        }
+
+        // Subtle ASCII drift
+        if (!reduceMotion) {
+          const ox = Math.sin(t * 0.28) * 14;
+          const oy = Math.cos(t * 0.22) * 10;
+          asciiArt.style.transform = `translate3d(${ox.toFixed(1)}px, ${oy.toFixed(1)}px, 0)`;
+        }
+
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+
+      // ---------------------------------------------------------------
+      // 6. Switches & Auto-Telemetry
+      // ---------------------------------------------------------------
+      function bindSwitch(id, initial, onToggle) {
+        const btn = document.getElementById(id);
+        let checked = initial;
+        btn.addEventListener('click', () => {
+          checked = !checked;
+          btn.setAttribute('aria-checked', String(checked));
+          onToggle(checked);
+        });
+      }
+
+      bindSwitch('toggle-motion', false, (val) => {
+        reduceMotion = val;
+        root.classList.toggle('reduce-motion', val);
+      });
+
+      const asciiBackdrop = document.getElementById('ascii-backdrop');
+      bindSwitch('toggle-ascii', true, (val) => {
+        asciiBackdrop.style.display = val ? 'flex' : 'none';
+      });
+
+      let telemetryOn = true;
+      bindSwitch('toggle-telemetry', true, (val) => {
+        telemetryOn = val;
+      });
+      setInterval(() => {
+        if (!telemetryOn) return;
+        ramValue = Math.max(512, Math.min(8192, ramValue + Math.floor((Math.random() - 0.45) * 420)));
+        eventCount += Math.floor(Math.random() * 64) + 8;
+        odoRam.setValue(ramValue);
+        odoEvents.setValue(eventCount);
+      }, 2500);
+
+      // ---------------------------------------------------------------
+      // 7. Sidebar collapse, Navigation, Search & Portal Dropdown
+      // ---------------------------------------------------------------
+      const sidebar = document.getElementById('sidebar');
+      document.getElementById('sidebar-toggle').addEventListener('click', () => {
+        sidebar.classList.toggle('collapsed');
+      });
+
+      const navButtons = document.querySelectorAll('#sidebar-nav .nav-item');
+      const viewPanels = document.querySelectorAll('.view-panel');
+      navButtons.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          navButtons.forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          const target = `view-${btn.dataset.view}`;
+          viewPanels.forEach((p) => p.classList.toggle('active', p.id === target));
+        });
+      });
+
+      // Sidebar quick-filter
+      document.getElementById('sidebar-filter').addEventListener('input', (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        navButtons.forEach((btn) => {
+          const text = btn.textContent.toLowerCase();
+          btn.style.display = !q || text.includes(q) ? '' : 'none';
+        });
+      });
+
+      // Portal Dropdown
+      const ddTrigger = document.getElementById('dropdown-trigger');
+      const ddLabel = document.getElementById('dropdown-label');
+      const ddMenu = document.getElementById('portal-dropdown');
+      let currentFilter = 'all';
+      let currentSearch = '';
+
+      function applyCardFilter() {
+        document.querySelectorAll('.demo-card').forEach((card) => {
+          const matchCat = currentFilter === 'all' || card.dataset.category === currentFilter;
+          const matchSearch = !currentSearch || card.dataset.search.includes(currentSearch) || card.textContent.toLowerCase().includes(currentSearch);
+          card.style.display = matchCat && matchSearch ? '' : 'none';
+        });
+      }
+
+      document.getElementById('toolbar-search').addEventListener('input', (e) => {
+        currentSearch = e.target.value.trim().toLowerCase();
+        applyCardFilter();
+      });
+
+      function closeDropdown() {
+        ddMenu.classList.remove('open');
+        ddTrigger.setAttribute('aria-expanded', 'false');
+      }
+
+      ddTrigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const isOpen = ddMenu.classList.contains('open');
+        if (isOpen) {
+          closeDropdown();
+          return;
+        }
+        const rect = ddTrigger.getBoundingClientRect();
+        ddMenu.style.top = `${rect.bottom + 8}px`;
+        ddMenu.style.left = `${Math.min(window.innerWidth - 206, rect.left)}px`;
+        ddMenu.classList.add('open');
+        ddTrigger.setAttribute('aria-expanded', 'true');
+      });
+
+      ddMenu.addEventListener('click', (e) => {
+        const item = e.target.closest('.dropdown-item');
+        if (!item) return;
+        currentFilter = item.dataset.filter;
+        ddMenu.querySelectorAll('.dropdown-item').forEach((el) => {
+          const sel = el === item;
+          el.classList.toggle('selected', sel);
+          el.lastElementChild.textContent = sel ? '•' : '';
+        });
+        ddLabel.textContent = `Фильтр: ${item.firstElementChild.textContent.split(' ')[0]}`;
+        applyCardFilter();
+        closeDropdown();
+      });
+
+      document.addEventListener('click', (e) => {
+        if (!ddMenu.contains(e.target) && e.target !== ddTrigger) closeDropdown();
+      });
+
+      // Modal
+      const modalBackdrop = document.getElementById('modal-backdrop');
+      const openModal = () => modalBackdrop.classList.add('open');
+      const closeModal = () => modalBackdrop.classList.remove('open');
+      document.getElementById('open-modal-btn').addEventListener('click', openModal);
+      document.getElementById('close-modal-btn').addEventListener('click', closeModal);
+      document.getElementById('modal-cancel-btn').addEventListener('click', closeModal);
+      document.getElementById('modal-confirm-btn').addEventListener('click', () => {
+        eventCount += 1;
+        odoEvents.setValue(eventCount);
+        closeModal();
+      });
+      modalBackdrop.addEventListener('click', (e) => {
+        if (e.target === modalBackdrop) closeModal();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          closeModal();
+          closeDropdown();
+        }
+      });
+
+      // Initial layout pass for theme indicator
+      requestAnimationFrame(applyTheme);
+    })();
+  </script>
+</body>
+</html>

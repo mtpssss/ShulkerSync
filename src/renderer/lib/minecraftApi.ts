@@ -237,8 +237,36 @@ export const materializeSharedServer = (config: ServerConfig) =>
     sharedOwner: config.sharedOwner ?? null,
   });
 
+export interface ApplyModpackResult {
+  copied: number;
+  skippedClientOnly: number;
+  skippedNames: string[];
+}
+
 export const applyModpackToServer = (packId: string, serverId: string) =>
-  invoke<number>('apply_modpack_to_server_cmd', { packId, serverId });
+  invoke<ApplyModpackResult>('apply_modpack_to_server_cmd', { packId, serverId });
+
+export interface CustomModUploadPayload {
+  fileName: string;
+  bytes: number[];
+}
+
+export const uploadCustomModpackMods = (
+  packId: string,
+  files: CustomModUploadPayload[],
+  repositoryFullName?: string | null,
+) =>
+  invoke<ModpackFolderRecord>('upload_custom_modpack_mods_cmd', {
+    packId,
+    files,
+    repositoryFullName: repositoryFullName ?? null,
+  });
+
+export const scanModpackMods = (packId: string) =>
+  invoke<ModpackFolderRecord>('scan_modpack_mods_cmd', { packId });
+
+export const syncModpackCustomMods = (packId: string, repositoryFullName: string) =>
+  invoke<ModpackFolderRecord>('sync_modpack_custom_mods_cmd', { packId, repositoryFullName });
 
 export const updateServerFriendAcl = (params: {
   serverRepoFullName: string;

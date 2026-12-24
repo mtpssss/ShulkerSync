@@ -54,6 +54,7 @@ import {
 } from '../lib/store';
 import { SYNC_BASELINE_KEY, runCloudSync } from '../lib/cloudSync';
 import { useT } from '../lib/i18n';
+import { APP_VERSION, useAppVersion } from '../lib/appVersion';
 import { useToast } from '../components/ui/Toast';
 import {
   checkAppUpdate,
@@ -163,7 +164,7 @@ export function SettingsPage() {
       servers: Object.values(servers),
       theme,
       exportedAt: new Date().toISOString(),
-      version: '2.0.1',
+      version: APP_VERSION,
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1735,6 +1736,7 @@ function AdvancedTab({
 // ========================================
 
 function AboutTab() {
+  const appVersion = useAppVersion();
   const { addToast } = useToast();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -1813,7 +1815,7 @@ function AboutTab() {
           Zero-Backend Minecraft Server Manager with GitHub Vault Sync &amp; ACL
         </p>
         <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-          <Badge variant="primary">v2.0.1</Badge>
+          <Badge variant="primary">v{appVersion}</Badge>
           <Badge variant="neutral">Tauri 2.0 + React 18</Badge>
           <Badge variant="neutral">Rust + TypeScript</Badge>
         </div>

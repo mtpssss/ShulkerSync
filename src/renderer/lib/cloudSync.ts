@@ -6,6 +6,7 @@ import {
   setDiscordRpcClientId,
   setDiscordRpcEnabled,
   syncGithubAppData,
+  syncModpackCustomMods,
   type GithubSyncAction,
   type ModpackFolderRecord,
 } from './minecraftApi';
@@ -205,7 +206,22 @@ export async function createGithubSyncSnapshot(): Promise<GithubSyncSnapshot> {
     },
   }));
 
-  const modpacks = isTauri() ? await listModpackFolders().catch(() => []) : [];
+  let modpacks = isTauri() ? await listModpackFolders().catch(() => []) : [];
+  // Ensure any local custom (non-Modrinth) .jar mods are uploaded to the user's GitHub Vault before syncing
+  if (isTauri() && ghState.authMode === 'github' && ghState.repository?.fullName) {
+    const repoFull = ghState.repository.fullName;
+    const syncedPacks: ModpackFolderRecord[] = [];
+    for (const pack of modpacks) {
+      const hasUnsyncedCustom = pack.mods.some(m => !m.url || m.url.trim() === '');
+      if (hasUnsyncedCustom) {
+        const updated = await syncModpackCustomMods(pack.id, repoFull).catch(() => pack);
+        syncedPacks.push(updated);
+      } else {
+        syncedPacks.push(pack);
+      }
+    }
+    modpacks = syncedPacks;
+  }
 
   return {
     schemaVersion: 2,

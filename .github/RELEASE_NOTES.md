@@ -1,39 +1,37 @@
-# ShulkerSync v2.0.2
+# ShulkerSync v2.0.3
 
 > [!WARNING]
 > **Early Release / Ранний релиз:** ShulkerSync находится в ранней стадии разработки — в программе всё ещё могут встречаться баги. Делайте бэкапы важных миров перед синхронизацией и сообщайте о найденных проблемах в [Issues](https://github.com/mtpssss/ShulkerSync/issues).
 
 ---
 
-## 🇷🇺 Что нового в v2.0.2
+## 🇷🇺 Что нового в v2.0.3
 
-### Исправления синхронизации GitHub (мультисерверность)
-- **Изолированные ветки `server/<id>` для каждого сервера:** серверы в одном приватном хранилище GitHub больше не перезаписывают друг друга на ветке `main` и не затирают общие файлы профиля/друзей.
-- **Защита от переименования серверов:** `apply_server_manifest_to_config` теперь строго проверяет `manifest.id == config.id` — один сервер больше никогда не переименуется в другой после `git pull`.
-- **Отдельные ACL-файлы на каждый сервер:** права друзей теперь хранятся в `shulkersync/acl/<server_id>.json` с привязкой к ветке сервера — можно безопасно делиться несколькими серверами сразу.
-- **Умный union-merge облачной синхронизации:** при синхронизации между несколькими ПК локальные и удалённые серверы/модпаки объединяются по `id` без потери несохранённых серверов, а живые логи исключены из снапшота (исчезли ложные конфликты).
+### Java: установка и точный подбор версии
+- **Починена установка Java (Eclipse Temurin 8 / 11 / 17 / 21 / 25):** автоматическая очистка битых/недокачанных папок `temurin-X`, резервные источники Adoptium (GA → EA → Assets API) и ретраи при блокировке файлов антивирусом Windows Defender.
+- **Исправлен выбор версии Java:** при включённом `Auto-Detect` серверы теперь строго выбирают **точную** требуемую major-версию Java под версию Minecraft (Java 8 для ≤1.16.5, Java 17 для 1.17–1.20.4, Java 21 для 1.20.5–1.21.x, Java 25 для 26.x+), а не случайную более новую.
+- **Автоустановка недостающей Java:** если нужная версия Java не найдена на ПК, ShulkerSync автоматически скачает и установит её перед запуском сервера.
 
-### Производительность серверов и интерфейса
-- **Убран фоновый live file-watcher во время игры:** Git больше не коммитит файлы мира каждые 5 секунд поверх активных чанков Minecraft — исчезли просадки TPS, блокировки диска и утечка фоновых задач. Синхронизация работает чисто перед запуском и после остановки (включая `/stop` в игре).
-- **G1GC (Aikar) флаги Java по умолчанию:** серверы автоматически запускаются с оптимизированными параметрами сборщика мусора G1GC (с адаптацией для ≤12 ГБ и ≥12 ГБ RAM).
-- **Быстрый сбор метрик и очистка туннелей:** мониторинг запрашивает только целевой PID сервера вместо скана всех процессов Windows, а Playit.gg / DuckDNS-туннели автоматически останавливаются при неожиданном выходе сервера.
-- **Плавный UI без фризов на логах:** убрана синхронная запись консоли в `localStorage` на каждую строку вывода, добавлена пакетная обработка логов (раз в 80 мс) и подключён поток живых метрик `server-metrics`.
+### Модпаки: свои `.jar`-моды, распознавание и фильтр для сервера
+- **Загрузка своих `.jar`-модов (`Upload .jar`):** можно добавлять локальные моды прямо в модпак. Если мод есть на Modrinth — он автоматически опознаётся по SHA-1; если это приватный/кастомный мод — он загружается в ваш приватный GitHub Vault (`gh-vault://...`) для синхронизации между ПК и отправки друзьям.
+- **Автоопределение закинутых в папку модов (`Identify Mods`):** ShulkerSync сканирует `.jar`-файлы, вручную скопированные в папку `mods/`, и определяет их реальное название, версию, сторону (Client/Server) и ссылку через **Modrinth SHA-1 API** + чтение `fabric.mod.json` / `quilt.mod.json` / `mods.toml` / `neoforge.mods.toml` / `mcmod.info`.
+- **Автофильтрация client-only модов при установке на сервер:** при применении модпака к серверу автоматически отсеиваются клиентские моды (Sodium, Iris, ModMenu, Xaero и любые моды с `environment: "client"` / `clientSideOnly = true` / `server_side: "unsupported"`) — на сервер копируются только серверные и универсальные моды.
 
-### Локализация и документация
-- **Переключатель языка интерфейса (Русский / English)** в **Настройки → Общие**.
-- Добавлена русская документация [README.ru.md](https://github.com/mtpssss/ShulkerSync/blob/main/README.ru.md) и обновлён скриншот вкладки сети без ошибок.
+### Версия в интерфейсе
+- Исправлена захардкоженная версия в **Настройки → О программе** и на экране входа — теперь версия подтягивается динамически из текущей сборки (`v2.0.3`).
 
 ---
 
-## 🇬🇧 What's New in v2.0.2
+## 🇬🇧 What's New in v2.0.3
 
-- **Multi-Server GitHub Sync Fixed:** Every server now syncs to its own isolated branch (`server/<id>`), manifest application strictly verifies `manifest.id == config.id` (preventing accidental server renaming), ACLs are stored per-server at `shulkersync/acl/<server_id>.json`, and cloud app-data sync uses union-merge by server ID.
-- **Server & UI Performance Overhaul:** Removed live recursive Git commits while Minecraft is actively writing chunks, added Aikar-tuned G1GC JVM flags by default, switched metrics polling to single-PID inspection, added 80ms stdout log batching, and removed synchronous `localStorage` log writes on every console line.
-- **Language Switcher:** Live **English / Русский** toggle in **Settings → General**, plus [README.ru.md](https://github.com/mtpssss/ShulkerSync/blob/main/README.ru.md).
+- **Java Install & Selection Fixed:** Auto-cleans broken Temurin folders, adds Adoptium GA/EA/Assets fallbacks and Windows Defender rename retries, strictly matches the exact required Java major version per Minecraft release, and auto-installs missing required Java on server start.
+- **Custom `.jar` Mods, Auto-Identification & Vault Sync/Share:** Upload custom `.jar` mods directly into modpacks, auto-identify manually dropped `.jar` files via Modrinth SHA-1 hash lookup + local JAR metadata (`fabric.mod.json` / `mods.toml`), and sync/share non-Modrinth custom mods through your private GitHub Vault.
+- **Server-Side Mod Filtering:** Applying a modpack to a server automatically filters out client-only mods (both from Modrinth metadata and JAR internals) and reports how many were skipped.
+- **Dynamic App Version:** Fixed stale hardcoded `v2.0.1` badges across Settings and Onboarding.
 
 ---
 
 ## 📦 Установка (Windows MSI)
-1. Скачайте файл **`ShulkerSync_2.0.2_x64_en-US.msi`** из раздела **Assets** ниже.
-2. Запустите установщик. Если Windows SmartScreen покажет предупреждение (приложение пока без платной EV-подписи), нажмите **Подробнее → Выполнить в любом случае**.
-3. После установки переключите язык на русский в **Settings → General → Interface Language**.
+1. Скачайте **`ShulkerSync_2.0.3_x64_en-US.msi`** из раздела **Assets** ниже.
+2. Запустите установщик (если Windows SmartScreen покажет предупреждение — нажмите **Подробнее → Выполнить в любом случае**).
+3. Переключить язык интерфейса на русский можно в **Settings → General → Interface Language**.

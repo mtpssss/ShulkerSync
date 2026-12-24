@@ -1582,6 +1582,131 @@ pub async fn respond_shared_modpack(
     Ok(())
 }
 
+/// Uploads a custom (non-Modrinth) `.jar` mod into the user's private GitHub Vault
+/// under `shulkersync/custom-mods/<sha1_12>-<safe_file_name>` so it can be shared and synced across PCs.
+pub async fn upload_custom_mod_to_vault(
+    state: &AppState,
+    repo_full_name: &str,
+    file_path: &std::path::Path,
+) -> Result<String, String> {
+    ensure_cloud_allowed(state)?;
+    let (owner, repo) = validate_github_repository_name(repo_full_name.trim())?;
+    let token = read_github_token(state)?;
+    let client = github_api_client()?;
+    let (repository, can_write) = fetch_repo_details(&client, &token, owner, repo).await?;
+    if !can_write {
+        return Err("Write permission is required on your GitHub Vault to upload custom mods.".to_string());
+    }
+    let branch = if repository.default_branch.is_empty() {
+        "main"
+    } else {
+        repository.default_branch.as_str()
+    };
+
+    let bytes = std::fs::read(file_path)
+        .map_err(|e| format!("Could not read custom mod {}: {}", file_path.display(), e))?;
+    if bytes.len() > 45 * 1024 * 1024 {
+        return Err("Custom mod exceeds GitHub Contents API 45 MB limit.".to_string());
+    }
+
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(&bytes);
+    let sha1_hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    let short_sha: String = sha1_hex.chars().take(12).collect();
+
+    let raw_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("custom-mod.jar");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let remote_path = format!("shulkersync/custom-mods/{}-{}", short_sha, safe_name);
+    let vault_url = format!("gh-vault://{}/{}/{}", owner, repo, remote_path);
+
+    // Check if already uploaded (same SHA1 + filename)
+    let api_url = format!(
+        "https://api.github.com/repos/{}/{}/contents/{}",
+        owner, repo, remote_path
+    );
+    if let Ok(check_resp) = client
+        .get(&api_url)
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .query(&[("ref", branch)])
+        .send()
+        .await
+    {
+        if check_resp.status().is_success() {
+            return Ok(vault_url);
+        }
+    }
+
+    let content = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let body = serde_json::json!({
+        "message": format!("Upload custom mod {}", safe_name),
+        "content": content,
+        "branch": branch,
+    });
+    let resp = client
+        .put(&api_url)
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github+json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Could not upload custom mod {} to GitHub Vault: {}", safe_name, e))?;
+    if !resp.status().is_success() {
+        return Err(github_error(resp).await);
+    }
+
+    Ok(vault_url)
+}
+
+/// Downloads a custom mod referenced by `gh-vault://<owner>/<repo>/<path>` using the user's GitHub token.
+pub async fn download_custom_mod_from_vault(
+    state: &AppState,
+    vault_url: &str,
+    dest_path: &std::path::Path,
+) -> Result<(), String> {
+    let rest = vault_url
+        .strip_prefix("gh-vault://")
+        .ok_or_else(|| "Invalid GitHub Vault mod URL".to_string())?;
+    let mut parts = rest.splitn(3, '/');
+    let owner = parts.next().filter(|s| !s.is_empty()).ok_or("Invalid vault URL owner")?;
+    let repo = parts.next().filter(|s| !s.is_empty()).ok_or("Invalid vault URL repo")?;
+    let path = parts.next().filter(|s| !s.is_empty()).ok_or("Invalid vault URL path")?;
+
+    let token = read_github_token(state)?;
+    let client = github_api_client()?;
+    let api_url = format!(
+        "https://api.github.com/repos/{}/{}/contents/{}",
+        owner, repo, path
+    );
+    let resp = client
+        .get(&api_url)
+        .bearer_auth(&token)
+        .header("Accept", "application/vnd.github.raw+json")
+        .send()
+        .await
+        .map_err(|e| format!("Could not download custom mod from GitHub Vault: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(github_error(resp).await);
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Could not read custom mod bytes: {}", e))?;
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(dest_path, &bytes)
+        .map_err(|e| format!("Could not save custom mod {}: {}", dest_path.display(), e))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

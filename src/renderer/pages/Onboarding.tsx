@@ -19,6 +19,7 @@ import { Input, Select } from '../components/ui/Input';
 import { InteractiveGlassCard } from '../components/ui/InteractiveGlassCard';
 import { GithubAvatar } from '../components/ui/SafeImage';
 import { GithubBrowserAuthPanel } from '../components/minecraft/GithubBrowserAuthPanel';
+import { APP_VERSION } from '../lib/appVersion';
 import {
   AsciiDivider,
   AsciiEndBackground,
@@ -87,7 +88,7 @@ function AuthChoiceCard() {
             <span className="text-text-muted">::</span>
             <span className="text-text-primary">gateway</span>
             <span className="rounded border border-border-primary bg-bg-tertiary px-1.5 py-0.5 text-[10px] text-text-muted">
-              v2.0.1
+              v{APP_VERSION}
             </span>
           </div>
         </div>

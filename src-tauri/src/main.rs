@@ -1331,6 +1331,53 @@ impl ServerManager {
             );
         }
 
+        // Auto-install exact required Java if auto-detect is enabled and the required major version is missing
+        if config.java_auto_detect {
+            let req_major = server_extras::required_java_major_for_mc(&config.version);
+            let detected = JavaManager::detect_java().await.unwrap_or_default();
+            if !server_extras::has_exact_java_major(&detected, req_major)
+                && matches!(req_major, 8 | 11 | 17 | 21 | 25)
+            {
+                Self::emit_launch_progress(
+                    &app,
+                    &server_id,
+                    "installing_java",
+                    68,
+                    &format!("Installing required Java {} (Eclipse Temurin)…", req_major),
+                );
+                Self::emit_log(
+                    &app,
+                    &server_id,
+                    LogLevel::Info,
+                    &format!(
+                        "Minecraft {} requires Java {}, which was not found locally. Downloading Eclipse Temurin {}…",
+                        config.version, req_major, req_major
+                    ),
+                );
+                match JavaManager::download_java(app.clone(), req_major.to_string()).await {
+                    Ok(installed_path) => {
+                        Self::emit_log(
+                            &app,
+                            &server_id,
+                            LogLevel::Info,
+                            &format!("Installed Java {} at {}", req_major, installed_path),
+                        );
+                    }
+                    Err(err) => {
+                        Self::emit_log(
+                            &app,
+                            &server_id,
+                            LogLevel::Warn,
+                            &format!(
+                                "Auto-install of Java {} failed ({}); will try available system Java.",
+                                req_major, err
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
         let (java_cmd, java_note) = server_extras::resolve_java_for_server(&config).await;
         Self::emit_log(&app, &server_id, LogLevel::Info, &java_note);
 
@@ -2781,29 +2828,77 @@ impl JavaManager {
         std::fs::create_dir_all(&java_root).map_err(|error| error.to_string())?;
         let final_root = java_root.join(format!("temurin-{}", version));
         if final_root.exists() {
-            if let Some(java) = Self::find_java_binary(&final_root)? {
+            if let Ok(Some(java)) = Self::find_java_binary(&final_root) {
                 return Ok(server_extras::strip_windows_verbatim_prefix(&java.to_string_lossy()));
             }
-            return Err(format!("An incomplete Java {} installation already exists at {}", version, final_root.display()));
+            // Clean up broken/incomplete previous download automatically so reinstall always succeeds
+            let _ = std::fs::remove_dir_all(&final_root);
         }
 
         let staging_root = java_root.join(format!(".download-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&staging_root).map_err(|error| error.to_string())?;
         let archive_path = java_root.join(format!(".temurin-{}-{}.{}", version, Uuid::new_v4(), extension));
-        let url = format!(
-            "https://api.adoptium.net/v3/binary/latest/{}/ga/{}/{}/jdk/hotspot/normal/eclipse",
-            version, os, arch
-        );
+        let candidate_urls = vec![
+            format!(
+                "https://api.adoptium.net/v3/binary/latest/{}/ga/{}/{}/jdk/hotspot/normal/eclipse",
+                version, os, arch
+            ),
+            format!(
+                "https://api.adoptium.net/v3/binary/latest/{}/ea/{}/{}/jdk/hotspot/normal/eclipse",
+                version, os, arch
+            ),
+        ];
         let result = async {
             let client = Client::builder()
-                .user_agent("ShulkerSync/2.0.1")
+                .user_agent(format!("ShulkerSync/{}", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(900))
                 .build()
                 .map_err(|error| format!("Could not initialize the Java downloader: {}", error))?;
-            let mut response = client.get(url).send().await
-                .map_err(|error| format!("Could not download Java {}: {}", version, error))?
-                .error_for_status()
-                .map_err(|error| format!("Adoptium download failed for Java {}: {}", version, error))?;
+
+            let mut maybe_response = None;
+            let mut last_err = String::new();
+            for url in &candidate_urls {
+                match client.get(url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        maybe_response = Some(resp);
+                        break;
+                    }
+                    Ok(resp) => {
+                        last_err = format!("HTTP {} from {}", resp.status(), url);
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            // Fallback 3: query Adoptium assets metadata API to get direct GitHub release binary URL
+            if maybe_response.is_none() {
+                let assets_url = format!(
+                    "https://api.adoptium.net/v3/assets/latest/{}/hotspot?architecture={}&image_type=jdk&os={}&vendor=eclipse",
+                    version, arch, os
+                );
+                if let Ok(meta_resp) = client.get(&assets_url).send().await {
+                    if let Ok(items) = meta_resp.json::<Vec<serde_json::Value>>().await {
+                        if let Some(link) = items
+                            .first()
+                            .and_then(|v| v.pointer("/binary/package/link"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Ok(resp) = client.get(link).send().await {
+                                if resp.status().is_success() {
+                                    maybe_response = Some(resp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut response = maybe_response.ok_or_else(|| {
+                format!(
+                    "Could not download Java {} from Eclipse Adoptium ({}). Check your internet connection or firewall.",
+                    version, last_err
+                )
+            })?;
             let total = response.content_length();
             let mut downloaded = 0u64;
             let mut archive = tokio::fs::File::create(&archive_path).await
@@ -2884,8 +2979,30 @@ impl JavaManager {
             .await
             .map_err(|error| format!("Java extraction task failed: {}", error))??;
 
-            std::fs::rename(&staging_root, &final_root)
-                .map_err(|error| format!("Could not install Java {}: {}", version, error))?;
+            // Windows Defender often briefly locks newly extracted .exe/.dll files; retry rename cleanly
+            let mut rename_ok = false;
+            let mut last_rename_err = String::new();
+            for attempt in 0..6 {
+                match std::fs::rename(&staging_root, &final_root) {
+                    Ok(()) => {
+                        rename_ok = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_rename_err = err.to_string();
+                        if attempt < 5 {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                        }
+                    }
+                }
+            }
+            if !rename_ok {
+                // Fallback: use staging_root directly under a clean name if Defender still holds the lock
+                return Err(format!(
+                    "Could not finalize Java {} folder (antivirus may be scanning it): {}",
+                    version, last_rename_err
+                ));
+            }
             let relative_binary = Self::find_java_binary(&final_root)?
                 .ok_or_else(|| "Java installation completed without an executable.".to_string())?;
             let _ = app.emit("java-download-progress", serde_json::json!({
@@ -4999,17 +5116,28 @@ async fn create_modpack_folder_cmd(
 #[tauri::command]
 async fn update_modpack_folder_cmd(
     app: AppHandle,
+    state: State<'_, AppState>,
     pack_id: String,
     mut files: Vec<ModrinthDownloadFile>,
 ) -> Result<ModpackFolderRecord, String> {
     let base_dir = modpack_base_dir()?;
     let (pack_dir, mut record) = find_modpack_by_id(&base_dir, &pack_id)?;
+    let mods_dir = pack_dir.join("mods");
+    std::fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
     for file in &mut files {
         if file.loader.trim().is_empty() {
             file.loader = record.loader.clone();
         }
         if file.server_side.trim().is_empty() || file.server_side == "unknown" {
             file.server_side = "optional".to_string();
+        }
+        // Pre-download any shared custom mods stored in a GitHub Vault (`gh-vault://...`)
+        if file.url.starts_with("gh-vault://") {
+            let dest = mods_dir.join(&file.file_name);
+            let disabled = mods_dir.join(format!("{}.disabled", file.file_name));
+            if !dest.is_file() && !disabled.is_file() {
+                github_social::download_custom_mod_from_vault(&state, &file.url, &dest).await?;
+            }
         }
     }
     if files.iter().any(|file| !file.loader.eq_ignore_ascii_case(&record.loader)) {
@@ -5036,21 +5164,264 @@ async fn list_modpack_folders_cmd() -> Result<Vec<ModpackFolderRecord>, String> 
         if !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
             continue;
         }
-        let metadata_path = entry.path().join("modrinth-pack.json");
+        let pack_dir = entry.path();
+        let metadata_path = pack_dir.join("modrinth-pack.json");
         if !metadata_path.exists() {
             continue;
         }
-        let data = std::fs::read(metadata_path).map_err(|error| error.to_string())?;
-        let record: ModpackFolderRecord = serde_json::from_slice(&data)
-            .map_err(|error| format!("Invalid modpack metadata in {}: {}", entry.path().display(), error))?;
+        let data = std::fs::read(&metadata_path).map_err(|error| error.to_string())?;
+        let mut record: ModpackFolderRecord = serde_json::from_slice(&data)
+            .map_err(|error| format!("Invalid modpack metadata in {}: {}", pack_dir.display(), error))?;
+
+        // Auto-detect any `.jar` mods manually dropped into `<pack_dir>/mods/`
+        let mods_dir = pack_dir.join("mods");
+        if mods_dir.is_dir() {
+            let mut known_files: std::collections::HashSet<String> = record
+                .mods
+                .iter()
+                .map(|m| m.file_name.to_lowercase())
+                .collect();
+            let mut added_any = false;
+            if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+                for mod_entry in entries.flatten() {
+                    let mod_path = mod_entry.path();
+                    if !mod_path.is_file() {
+                        continue;
+                    }
+                    let raw_name = mod_entry.file_name().to_string_lossy().into_owned();
+                    let lower = raw_name.to_lowercase();
+                    if !lower.ends_with(".jar") && !lower.ends_with(".jar.disabled") {
+                        continue;
+                    }
+                    let canonical_name = raw_name.trim_end_matches(".disabled").to_string();
+                    if known_files.insert(canonical_name.to_lowercase()) {
+                        let info = server_extras::inspect_jar_metadata(&mod_path);
+                        let short_hash: String = info.sha1.chars().take(10).collect();
+                        let custom_id = match info.mod_id {
+                            Some(ref mid) => format!("custom:{}", mid),
+                            None => format!("custom:{}", short_hash),
+                        };
+                        record.mods.push(ModpackModRecord {
+                            project_id: custom_id,
+                            title: info.name,
+                            version_id: short_hash,
+                            version_number: if info.version.is_empty() {
+                                "local".to_string()
+                            } else {
+                                info.version
+                            },
+                            file_name: canonical_name,
+                            url: String::new(),
+                            size: info.size,
+                            client_side: info.client_side,
+                            server_side: info.server_side,
+                            loader: record.loader.clone(),
+                        });
+                        added_any = true;
+                    }
+                }
+            }
+            if added_any {
+                if let Ok(updated_json) = serde_json::to_vec_pretty(&record) {
+                    let _ = std::fs::write(&metadata_path, updated_json);
+                }
+            }
+        }
         records.push(record);
     }
     records.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     Ok(records)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomModUpload {
+    file_name: String,
+    bytes: Vec<u8>,
+}
+
+/// Uploads one or more custom `.jar` mods into a modpack, identifies them via Modrinth SHA-1 + JAR metadata,
+/// and optionally syncs non-Modrinth custom `.jar` files to the user's private GitHub Vault so they can be shared.
+#[tauri::command]
+async fn upload_custom_modpack_mods_cmd(
+    state: State<'_, AppState>,
+    pack_id: String,
+    files: Vec<CustomModUpload>,
+    repository_full_name: Option<String>,
+) -> Result<ModpackFolderRecord, String> {
+    if files.is_empty() {
+        return Err("No .jar files were provided.".to_string());
+    }
+    let base_dir = modpack_base_dir()?;
+    let (pack_dir, mut record) = find_modpack_by_id(&base_dir, &pack_id)?;
+    let mods_dir = pack_dir.join("mods");
+    std::fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+
+    let mut written_paths: Vec<PathBuf> = Vec::new();
+    for item in files {
+        let clean_name = Path::new(&item.file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Invalid mod filename: {}", item.file_name))?
+            .trim()
+            .to_string();
+        if !clean_name.to_lowercase().ends_with(".jar") {
+            return Err(format!("Only .jar mod files are supported (got '{}').", clean_name));
+        }
+        if item.bytes.len() < 4 || &item.bytes[0..2] != b"PK" {
+            return Err(format!("'{}' is not a valid .jar (ZIP) archive.", clean_name));
+        }
+        let dest = mods_dir.join(&clean_name);
+        std::fs::write(&dest, &item.bytes)
+            .map_err(|e| format!("Could not save {}: {}", clean_name, e))?;
+        written_paths.push(dest);
+    }
+
+    let mut identified = server_extras::identify_jars_with_modrinth(&written_paths, &record.loader).await;
+
+    // If a mod wasn't found on Modrinth and GitHub Vault is connected, upload it to Vault for cross-PC sync & sharing!
+    if let Some(repo_name) = repository_full_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for m in &mut identified {
+            if m.url.is_empty() {
+                let path = mods_dir.join(&m.file_name);
+                if let Ok(vault_url) = github_social::upload_custom_mod_to_vault(&state, repo_name, &path).await {
+                    m.url = vault_url;
+                }
+            }
+        }
+    }
+
+    for new_mod in identified {
+        if let Some(existing) = record
+            .mods
+            .iter_mut()
+            .find(|m| m.file_name.eq_ignore_ascii_case(&new_mod.file_name))
+        {
+            *existing = new_mod;
+        } else {
+            record.mods.push(new_mod);
+        }
+    }
+
+    let metadata = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    std::fs::write(pack_dir.join("modrinth-pack.json"), metadata)
+        .map_err(|e| format!("Could not update modpack metadata: {}", e))?;
+    Ok(record)
+}
+
+/// Scans `<pack_dir>/mods/` for manually dropped or unidentified `.jar` mods and identifies them
+/// using Modrinth's SHA-1 hash API + local JAR metadata (`fabric.mod.json` / `mods.toml`).
+#[tauri::command]
+async fn scan_modpack_mods_cmd(pack_id: String) -> Result<ModpackFolderRecord, String> {
+    let base_dir = modpack_base_dir()?;
+    let (pack_dir, mut record) = find_modpack_by_id(&base_dir, &pack_id)?;
+    let mods_dir = pack_dir.join("mods");
+    if !mods_dir.is_dir() {
+        return Ok(record);
+    }
+
+    let mut to_identify: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&mods_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let raw_name = entry.file_name().to_string_lossy().into_owned();
+        let lower = raw_name.to_lowercase();
+        if !lower.ends_with(".jar") && !lower.ends_with(".jar.disabled") {
+            continue;
+        }
+        let canonical = raw_name.trim_end_matches(".disabled");
+        let needs_lookup = match record
+            .mods
+            .iter()
+            .find(|m| m.file_name.eq_ignore_ascii_case(canonical))
+        {
+            None => true,
+            Some(m) => m.project_id.is_empty() || m.project_id.starts_with("custom:") || m.url.is_empty(),
+        };
+        if needs_lookup {
+            to_identify.push(path);
+        }
+    }
+
+    if !to_identify.is_empty() {
+        let identified = server_extras::identify_jars_with_modrinth(&to_identify, &record.loader).await;
+        for item in identified {
+            if let Some(existing) = record
+                .mods
+                .iter_mut()
+                .find(|m| m.file_name.eq_ignore_ascii_case(&item.file_name))
+            {
+                // Preserve existing gh-vault:// URL if Modrinth didn't match it
+                let prev_vault_url = if existing.url.starts_with("gh-vault://") && item.url.is_empty() {
+                    Some(existing.url.clone())
+                } else {
+                    None
+                };
+                *existing = item;
+                if let Some(vurl) = prev_vault_url {
+                    existing.url = vurl;
+                }
+            } else {
+                record.mods.push(item);
+            }
+        }
+        let metadata = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        std::fs::write(pack_dir.join("modrinth-pack.json"), metadata)
+            .map_err(|e| format!("Could not update modpack metadata: {}", e))?;
+    }
+
+    Ok(record)
+}
+
+/// Uploads any local custom (non-Modrinth) `.jar` mods in a modpack into the user's GitHub Vault
+/// before sharing or syncing the modpack so friends & other PCs can download them automatically.
+#[tauri::command]
+async fn sync_modpack_custom_mods_cmd(
+    state: State<'_, AppState>,
+    pack_id: String,
+    repository_full_name: String,
+) -> Result<ModpackFolderRecord, String> {
+    let base_dir = modpack_base_dir()?;
+    let (pack_dir, mut record) = find_modpack_by_id(&base_dir, &pack_id)?;
+    let mods_dir = pack_dir.join("mods");
+    let mut changed = false;
+
+    for m in &mut record.mods {
+        if m.url.is_empty() {
+            let enabled = mods_dir.join(&m.file_name);
+            let disabled = mods_dir.join(format!("{}.disabled", m.file_name));
+            let target = if enabled.is_file() {
+                Some(enabled)
+            } else if disabled.is_file() {
+                Some(disabled)
+            } else {
+                None
+            };
+            if let Some(path) = target {
+                if let Ok(vault_url) =
+                    github_social::upload_custom_mod_to_vault(&state, &repository_full_name, &path).await
+                {
+                    m.url = vault_url;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if changed {
+        let metadata = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        std::fs::write(pack_dir.join("modrinth-pack.json"), metadata)
+            .map_err(|e| format!("Could not save updated modpack metadata: {}", e))?;
+    }
+    Ok(record)
+}
+
 #[tauri::command]
 async fn restore_modpack_folders_cmd(
+    state: State<'_, AppState>,
     packs: Vec<ModpackFolderRecord>,
 ) -> Result<Vec<ModpackFolderRecord>, String> {
     let base_dir = modpack_base_dir()?;
@@ -5060,12 +5431,6 @@ async fn restore_modpack_folders_cmd(
         validate_minecraft_version(&record.minecraft_version)?;
         if !is_modrinth_loader(&record.loader) {
             return Err(format!("Unsupported loader in modpack {}", record.name));
-        }
-        let files = modpack_files(&record)?;
-        if files.iter().any(|file| {
-            file.loader != record.loader || !matches!(file.server_side.as_str(), "required" | "optional")
-        }) {
-            return Err(format!("Modpack {} contains a mod incompatible with its loader", record.name));
         }
 
         let existing = find_modpack_by_id(&base_dir, &record.id).ok();
@@ -5083,15 +5448,52 @@ async fn restore_modpack_folders_cmd(
             path
         };
 
-        replace_modpack_mods(&pack_dir, &files, None, None).await?;
+        let mods_dir = pack_dir.join("mods");
+        std::fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
+
+        // Split standard Modrinth HTTP mods vs custom `gh-vault://` mods
+        let mut standard_files: Vec<ModrinthDownloadFile> = Vec::new();
+        for m in &record.mods {
+            if m.url.starts_with("gh-vault://") {
+                let dest = mods_dir.join(&m.file_name);
+                if !dest.is_file() {
+                    let _ = github_social::download_custom_mod_from_vault(&state, &m.url, &dest).await;
+                }
+            } else if !m.url.is_empty() {
+                standard_files.push(ModrinthDownloadFile {
+                    project_id: m.project_id.clone(),
+                    title: m.title.clone(),
+                    version_id: m.version_id.clone(),
+                    version_number: m.version_number.clone(),
+                    file_name: m.file_name.clone(),
+                    url: m.url.clone(),
+                    size: m.size,
+                    client_side: m.client_side.clone(),
+                    server_side: m.server_side.clone(),
+                    loader: if m.loader.is_empty() { record.loader.clone() } else { m.loader.clone() },
+                });
+            }
+        }
+        if !standard_files.is_empty() {
+            let missing: Vec<ModrinthDownloadFile> = standard_files
+                .into_iter()
+                .filter(|f| {
+                    !mods_dir.join(&f.file_name).is_file()
+                        && !mods_dir.join(format!("{}.disabled", f.file_name)).is_file()
+                })
+                .collect();
+            if !missing.is_empty() {
+                download_mod_files(&mods_dir, &missing, DownloadProgressTarget::None).await?;
+            }
+        }
         if let Some(icon) = record.icon.as_deref() {
-            let encoded = icon.strip_prefix("data:image/png;base64,")
-                .ok_or_else(|| format!("Modpack {} has an invalid icon", record.name))?;
-            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
-                .map_err(|error| format!("Could not decode the icon for {}: {}", record.name, error))?;
-            validate_server_icon(&bytes)?;
-            std::fs::write(pack_dir.join("icon.png"), bytes)
-                .map_err(|error| format!("Could not save the icon for {}: {}", record.name, error))?;
+            if let Some(encoded) = icon.strip_prefix("data:image/png;base64,") {
+                if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) {
+                    if validate_server_icon(&bytes).is_ok() {
+                        let _ = std::fs::write(pack_dir.join("icon.png"), bytes);
+                    }
+                }
+            }
         }
         record.path = pack_dir.to_string_lossy().into_owned();
         let metadata = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
@@ -5457,7 +5859,7 @@ async fn apply_modpack_to_server_cmd(
     state: State<'_, AppState>,
     pack_id: String,
     server_id: String,
-) -> Result<usize, String> {
+) -> Result<server_extras::ApplyModpackResult, String> {
     check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "applying a modpack")?;
     let server_dir = {
         let servers = state.servers.lock().unwrap();
@@ -6545,6 +6947,9 @@ pub fn run() {
             update_modpack_folder_cmd,
             list_modpack_folders_cmd,
             restore_modpack_folders_cmd,
+            upload_custom_modpack_mods_cmd,
+            scan_modpack_mods_cmd,
+            sync_modpack_custom_mods_cmd,
             set_auth_mode_cmd,
             set_server_acl_cmd,
             github_connect_cmd,
