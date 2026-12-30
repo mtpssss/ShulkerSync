@@ -62,6 +62,7 @@ import {
   detectJavaInstallations,
   disconnectGithub,
   downloadJava,
+  getCurseForgeApiKeyStatus,
   getDiscordRpcStatus,
   getGithubUser,
   installAppUpdate,
@@ -70,9 +71,11 @@ import {
   openExternalUrl,
   reconnectDiscordRpc,
   saveGithubProfile,
+  setCurseForgeApiKey,
   setDiscordRpcClientId,
   setDiscordRpcEnabled,
   validateAndInitStorageRepo,
+  verifyJavaRuntime,
   type AppUpdateInfo,
   type AppUpdateProgress,
 } from '../lib/minecraftApi';
@@ -1420,10 +1423,41 @@ function JavaTab({
     };
   }, [downloadingVersion]);
 
-  const handleAddManual = () => {
-    if (!javaPath.trim()) return;
+  const handleAddManual = async () => {
+    const clean = javaPath.trim();
+    if (!clean) return;
+    if (isTauri()) {
+      try {
+        const res = await verifyJavaRuntime({ javaPath: clean });
+        if (!res.valid) {
+          addToast({
+            type: 'error',
+            title: 'Invalid Java executable',
+            message: res.message,
+          });
+          return;
+        }
+        onAdd({
+          path: res.resolvedPath,
+          version: res.version,
+          vendor: res.vendor,
+          architecture: res.architecture === 'arm64' ? 'arm64' : 'x64',
+          isDefault: installations.length === 0,
+        });
+        setJavaPath('');
+        addToast({
+          type: 'success',
+          title: `Verified Java ${res.version}`,
+          message: `${res.vendor} (${res.architecture})`,
+        });
+        return;
+      } catch (err) {
+        addToast({ type: 'error', title: 'Java check failed', message: String(err) });
+        return;
+      }
+    }
     onAdd({
-      path: javaPath.trim(),
+      path: clean,
       version: 'Custom',
       vendor: 'Manual',
       architecture: 'x64',
@@ -1431,6 +1465,20 @@ function JavaTab({
     });
     setJavaPath('');
     addToast({ type: 'success', title: 'Java installation added' });
+  };
+
+  const handleTestRuntime = async (path: string) => {
+    if (!isTauri()) return;
+    try {
+      const res = await verifyJavaRuntime({ javaPath: path });
+      addToast({
+        type: res.valid ? 'success' : 'error',
+        title: res.valid ? `Java ${res.version} works` : 'Java runtime check failed',
+        message: res.message,
+      });
+    } catch (err) {
+      addToast({ type: 'error', title: 'Verification failed', message: String(err) });
+    }
   };
 
   const handleDownload = async (version: string) => {
@@ -1516,6 +1564,15 @@ function JavaTab({
                     <Badge variant="neutral" size="sm">
                       {java.architecture}
                     </Badge>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => void handleTestRuntime(java.path)}
+                      aria-label="Test Java runtime"
+                      title="Verify Java runtime"
+                    >
+                      <CheckCircle className="h-3.5 w-3.5" />
+                    </Button>
                     {!java.isDefault && (
                       <Button
                         variant="ghost"
@@ -1642,6 +1699,36 @@ function AdvancedTab({
   const { addToast } = useToast();
   const { preferences, setPreference } = useAppPreferencesStore();
   const setTheme = useUIStore(state => state.setTheme);
+  const [cfKeyInput, setCfKeyInput] = useState('');
+  const [cfHasKey, setCfHasKey] = useState(false);
+  const [cfSaving, setCfSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    getCurseForgeApiKeyStatus()
+      .then(setCfHasKey)
+      .catch(() => {});
+  }, []);
+
+  const handleSaveCfKey = async () => {
+    setCfSaving(true);
+    try {
+      const saved = await setCurseForgeApiKey(cfKeyInput.trim() || null);
+      setCfHasKey(saved);
+      setCfKeyInput('');
+      addToast({
+        type: 'success',
+        title: saved ? 'CurseForge API key saved' : 'Cleared CurseForge API key',
+        message: saved
+          ? 'Using official api.curseforge.com endpoint (stored in OS keyring).'
+          : 'Reverted to built-in zero-config CurseForge proxy.',
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not save API key', message: String(cause) });
+    } finally {
+      setCfSaving(false);
+    }
+  };
 
   const handleResetDefaults = () => {
     setTheme(DEFAULT_THEME);
@@ -1650,6 +1737,59 @@ function AdvancedTab({
 
   return (
     <div className="space-y-5">
+      <Card padding="none">
+        <div className="flex items-center justify-between border-b border-border-primary px-5 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-text-primary">CurseForge API Key (Optional)</h2>
+            <p className="text-xs text-text-muted">
+              CurseForge works out of the box via a built-in proxy. Provide your own key for higher rate limits on the official API.
+            </p>
+          </div>
+          <Badge variant={cfHasKey ? 'success' : 'neutral'} size="sm">
+            {cfHasKey ? 'OFFICIAL KEY' : 'BUILTIN PROXY'}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 p-5">
+          <Input
+            type="password"
+            value={cfKeyInput}
+            onChange={e => setCfKeyInput(e.target.value)}
+            placeholder={cfHasKey ? '•••••••••••••••• (enter new key to replace)' : '$2a$10$... (optional CurseForge Core API key)'}
+            className="min-w-[260px] flex-1 font-mono text-xs"
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            loading={cfSaving}
+            disabled={!cfKeyInput.trim()}
+            onClick={() => void handleSaveCfKey()}
+          >
+            Save Key
+          </Button>
+          {cfHasKey && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={cfSaving}
+              onClick={() => {
+                setCfKeyInput('');
+                void (async () => {
+                  setCfSaving(true);
+                  try {
+                    const saved = await setCurseForgeApiKey(null);
+                    setCfHasKey(saved);
+                    addToast({ type: 'info', title: 'Removed CurseForge API key', message: 'Using built-in proxy.' });
+                  } finally {
+                    setCfSaving(false);
+                  }
+                })();
+              }}
+            >
+              Clear
+            </Button>
+          )}
+        </div>
+      </Card>
       <Card padding="none">
         <div className="border-b border-border-primary px-5 py-4">
           <h2 className="text-base font-semibold text-text-primary">Configuration Backup</h2>

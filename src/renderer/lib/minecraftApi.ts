@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AclUpdateResult,
+  BackupInfo,
+  CrashFixAction,
   DiscordRpcStatus,
   FriendRecord,
   GithubDeviceFlowStart,
@@ -8,8 +10,10 @@ import type {
   GithubRepository,
   GithubUser,
   JavaInstallation,
+  JavaVerificationResult,
   ModpackDiskModEntry,
   ServerAclPermissions,
+  ServerAutopilotConfig,
   ServerConfig,
   ServerFileEntry,
   ServerPlayerRecord,
@@ -21,6 +25,24 @@ import type {
 } from './types';
 
 export type ModrinthSide = 'required' | 'optional' | 'unsupported';
+export type ModSource = 'modrinth' | 'curseforge' | 'vault' | 'custom';
+
+export function inferModSource(mod: {
+  source?: string | null;
+  projectId?: string | null;
+  url?: string | null;
+}): ModSource {
+  const s = (mod.source || '').trim().toLowerCase();
+  if (s === 'modrinth' || s === 'curseforge' || s === 'vault' || s === 'custom') {
+    return s;
+  }
+  const pid = mod.projectId || '';
+  const url = mod.url || '';
+  if (pid.startsWith('cf:') || url.includes('forgecdn.net')) return 'curseforge';
+  if (url.startsWith('gh-vault://')) return 'vault';
+  if (pid.startsWith('custom:') || !url) return 'custom';
+  return 'modrinth';
+}
 
 export interface ModrinthProjectHit {
   projectId: string;
@@ -33,6 +55,8 @@ export interface ModrinthProjectHit {
   serverSide: ModrinthSide;
   versions: string[];
   categories: string[];
+  source?: ModSource;
+  websiteUrl?: string | null;
 }
 
 export interface ModrinthFile {
@@ -62,6 +86,7 @@ export interface ModrinthModSelection {
   clientSide: ModrinthSide;
   serverSide: ModrinthSide;
   loader: ServerType;
+  source?: ModSource;
 }
 
 export interface ModpackFolderRecord {
@@ -84,6 +109,7 @@ export interface ModpackFolderRecord {
     clientSide?: ModrinthSide;
     serverSide?: ModrinthSide;
     loader?: string;
+    source?: ModSource;
   }>;
   createdAt: string;
 }
@@ -116,6 +142,8 @@ export interface ModrinthProjectDetails {
   gallery: ModrinthGalleryItem[];
   versions: ModrinthProjectVersion[];
   dependencies: ModrinthDependencyInfo[];
+  source?: ModSource;
+  websiteUrl?: string | null;
 }
 
 export const listModpackFolders = () =>
@@ -328,6 +356,45 @@ export const detectJavaInstallations = () =>
 export const downloadJava = (version: string) =>
   invoke<string>('download_java_cmd', { version });
 
+export const verifyJavaRuntime = (params?: {
+  serverId?: string | null;
+  javaPath?: string | null;
+  mcVersion?: string | null;
+}) =>
+  invoke<JavaVerificationResult>('verify_java_runtime_cmd', {
+    serverId: params?.serverId ?? null,
+    javaPath: params?.javaPath ?? null,
+    mcVersion: params?.mcVersion ?? null,
+  });
+
+export const createServerBackup = (serverId: string, backup: BackupInfo) =>
+  invoke<BackupInfo>('create_backup_cmd', { serverId, backup });
+
+export const listServerBackups = (serverId: string) =>
+  invoke<BackupInfo[]>('list_backups_cmd', { serverId });
+
+export const restoreServerBackup = (serverId: string, backupId: string) =>
+  invoke<void>('restore_backup_cmd', { serverId, backupId });
+
+export const deleteServerBackup = (serverId: string, backupId: string) =>
+  invoke<void>('delete_backup_cmd', { serverId, backupId });
+
+export const getCrashFixes = (serverId: string) =>
+  invoke<CrashFixAction[]>('get_crash_fixes_cmd', { serverId });
+
+export const applyCrashFix = (serverId: string, kind: string, value?: string | null) =>
+  invoke<string>('apply_crash_fix_cmd', {
+    serverId,
+    kind,
+    value: value ?? null,
+  });
+
+export const getServerAutopilot = (serverId: string) =>
+  invoke<ServerAutopilotConfig>('get_server_autopilot_cmd', { serverId });
+
+export const saveServerAutopilot = (serverId: string, config: ServerAutopilotConfig) =>
+  invoke<ServerAutopilotConfig>('save_server_autopilot_cmd', { serverId, config });
+
 export interface MinecraftVersionsResult {
   versions: string[];
   source: 'live' | 'cached' | 'fallback';
@@ -432,11 +499,66 @@ export const getModrinthProjectDetails = (
   minecraftVersion: string,
   loader: string,
 ) =>
-  invoke<ModrinthProjectDetails>('get_modrinth_project_details_cmd', {
+  projectId.startsWith('cf:')
+    ? invoke<ModrinthProjectDetails>('get_curseforge_mod_details_cmd', {
+        projectId,
+        minecraftVersion,
+        loader,
+      })
+    : invoke<ModrinthProjectDetails>('get_modrinth_project_details_cmd', {
+        projectId,
+        minecraftVersion,
+        loader,
+      });
+
+export const searchCurseForgeMods = (
+  query: string,
+  minecraftVersion: string,
+  loader: string,
+  options?: {
+    category?: string;
+    sort?: string;
+    offset?: number;
+    limit?: number;
+  },
+) =>
+  invoke<ModrinthProjectHit[]>('search_curseforge_mods_cmd', {
+    query,
+    minecraftVersion,
+    loader,
+    category: options?.category ?? null,
+    sort: options?.sort ?? null,
+    offset: options?.offset ?? 0,
+    limit: options?.limit ?? 50,
+  });
+
+export const fetchCurseForgeModFiles = (
+  projectId: string,
+  minecraftVersion: string,
+  loader: string,
+) =>
+  invoke<ModrinthProjectVersion[]>('fetch_curseforge_mod_files_cmd', {
     projectId,
     minecraftVersion,
     loader,
   });
+
+export const getCurseForgeModDetails = (
+  projectId: string,
+  minecraftVersion: string,
+  loader: string,
+) =>
+  invoke<ModrinthProjectDetails>('get_curseforge_mod_details_cmd', {
+    projectId,
+    minecraftVersion,
+    loader,
+  });
+
+export const setCurseForgeApiKey = (apiKey: string | null) =>
+  invoke<boolean>('set_curseforge_api_key_cmd', { apiKey });
+
+export const getCurseForgeApiKeyStatus = () =>
+  invoke<boolean>('get_curseforge_api_key_status_cmd');
 
 export const updateModpackMetadata = (
   packId: string,
@@ -719,15 +841,23 @@ export async function getLatestCompatibleMod(
   minecraftVersion: string,
   loader: string
 ): Promise<ModrinthModSelection> {
-  const versions = await fetchModrinthProjectVersions(project.projectId, minecraftVersion, loader);
-  const version = versions.find(candidate =>
-    candidate.versionType === 'release' &&
-    candidate.gameVersions.includes(minecraftVersion) &&
-    candidate.loaders.includes(loader)
-  ) ?? versions.find(candidate =>
-    candidate.gameVersions.includes(minecraftVersion) &&
-    candidate.loaders.includes(loader)
-  );
+  const isCurseForge =
+    project.source === 'curseforge' || project.projectId.startsWith('cf:');
+
+  const versions = isCurseForge
+    ? await fetchCurseForgeModFiles(project.projectId, minecraftVersion, loader)
+    : await fetchModrinthProjectVersions(project.projectId, minecraftVersion, loader);
+
+  const version = isCurseForge
+    ? (versions.find(candidate => candidate.versionType === 'release') ?? versions[0])
+    : (versions.find(candidate =>
+        candidate.versionType === 'release' &&
+        candidate.gameVersions.includes(minecraftVersion) &&
+        candidate.loaders.includes(loader)
+      ) ?? versions.find(candidate =>
+        candidate.gameVersions.includes(minecraftVersion) &&
+        candidate.loaders.includes(loader)
+      ));
 
   if (!version) {
     throw new Error(`No ${loader} version for Minecraft ${minecraftVersion} is available.`);
@@ -737,7 +867,9 @@ export async function getLatestCompatibleMod(
     version.files.find(candidate => candidate.fileName.toLowerCase().endsWith('.jar'));
 
   if (!file || !file.fileName.toLowerCase().endsWith('.jar')) {
-    throw new Error('Modrinth did not provide a compatible JAR file for this mod.');
+    throw new Error(
+      `${isCurseForge ? 'CurseForge' : 'Modrinth'} did not provide a compatible JAR file for this mod.`,
+    );
   }
 
   return {
@@ -751,5 +883,6 @@ export async function getLatestCompatibleMod(
     clientSide: project.clientSide,
     serverSide: project.serverSide,
     loader: loader as ServerType,
+    source: isCurseForge ? 'curseforge' : 'modrinth',
   };
 }

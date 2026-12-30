@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Terminal,
@@ -97,9 +97,14 @@ function ConsoleView({ server, status }: ConsoleViewProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const filteredLogs = serverLogs
-    .filter(log => filter === 'all' || log.level === filter)
-    .filter(log => !searchQuery || log.message.toLowerCase().includes(searchQuery.toLowerCase()));
+  const filteredLogs = useMemo(
+    () =>
+      serverLogs
+        .filter(log => filter === 'all' || log.level === filter)
+        .filter(log => !searchQuery || log.message.toLowerCase().includes(searchQuery.toLowerCase()))
+        .reverse(),
+    [serverLogs, filter, searchQuery],
+  );
 
   // Auto-scroll to bottom
   useEffect(() => {

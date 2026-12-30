@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
@@ -56,6 +56,14 @@ export function Dashboard() {
       }),
     [serverList, statuses]
   );
+
+  // Live 1s uptime ticker when at least one server is running
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (activeServers.length === 0) return;
+    const id = window.setInterval(() => setTick(t => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [activeServers.length]);
 
   const recentServers = useMemo(
     () =>
@@ -232,7 +240,7 @@ export function Dashboard() {
                           </span>
                           <span>
                             {status?.metrics?.memoryUsed
-                              ? `${formatBytes(status.metrics.memoryUsed)} / ${formatBytes(status.metrics.memoryMax)}`
+                              ? `${formatBytes(status.metrics.memoryUsed * 1024 * 1024)} / ${formatBytes(status.metrics.memoryMax * 1024 * 1024)}`
                               : `${s.memory.min}–${s.memory.max}`}
                           </span>
                         </div>

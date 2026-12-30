@@ -148,8 +148,15 @@ function NativeBridgeSync() {
       crashReason?: string | null;
       crashDetails?: string[] | null;
     }>('server-state', event => {
+      const prev = useServersStore.getState().statuses[event.payload.serverId];
       updateStatus(event.payload.serverId, {
         state: event.payload.state,
+        startTime:
+          event.payload.state === 'running'
+            ? prev?.state === 'running' && prev.startTime
+              ? prev.startTime
+              : new Date()
+            : undefined,
         lastExitCode: event.payload.exitCode ?? null,
         crashReason: event.payload.crashReason ?? null,
         crashDetails: event.payload.crashDetails ?? null,
@@ -209,7 +216,7 @@ function NativeBridgeSync() {
     }>('server-metrics', event => {
       const { server_id, metrics } = event.payload;
       if (!server_id || !metrics) return;
-      addMetrics(server_id, {
+      const metricObj = {
         timestamp: new Date(),
         tps: metrics.tps ?? 20,
         memoryUsed: Math.round((metrics.memory_used ?? 0) / (1024 * 1024)),
@@ -219,6 +226,13 @@ function NativeBridgeSync() {
         entities: metrics.entities ?? 0,
         tileEntities: metrics.tile_entities ?? 0,
         chunksLoaded: metrics.chunks_loaded ?? 0,
+      };
+      addMetrics(server_id, metricObj);
+      updateStatus(server_id, {
+        metrics: metricObj,
+        tps: metricObj.tps,
+        memoryUsageMb: metricObj.memoryUsed,
+        cpuUsage: metricObj.cpuUsage,
       });
     })
       .then(stop => {

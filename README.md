@@ -6,8 +6,8 @@
 
 **🇬🇧 English** | [🇷🇺 Русский](README.ru.md)
 
-**Zero-Backend Minecraft Server Manager & Modrinth Modpack Builder**  
-*GitHub Vault World Sync · Playit.gg & DuckDNS Domains · Friend ACLs · Discord Rich Presence · Auto-Updates*
+**Zero-Backend Minecraft Server Manager & Dual-Source Mod Builder (Modrinth + CurseForge)**  
+*GitHub Vault World Sync · Playit.gg & DuckDNS · Friend ACLs · Real ZIP Backups · Crash Doctor & Autopilot · Discord RPC*
 
 [![Build & Release MSI](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml/badge.svg)](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/mtpssss/ShulkerSync?label=release&style=flat&color=111114)](https://github.com/mtpssss/ShulkerSync/releases/latest)

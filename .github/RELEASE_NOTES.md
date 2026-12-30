@@ -1,37 +1,57 @@
-# ShulkerSync v2.0.3
+# ShulkerSync v2.1.0
 
 > [!WARNING]
-> **Early Release / Ранний релиз:** ShulkerSync находится в ранней стадии разработки — в программе всё ещё могут встречаться баги. Делайте бэкапы важных миров перед синхронизацией и сообщайте о найденных проблемах в [Issues](https://github.com/mtpssss/ShulkerSync/issues).
+> **Early Release / Ранний релиз:** ShulkerSync активно развивается — перед крупными обновлениями делайте бэкапы миров (теперь встроены настоящие ZIP-бэкапы прямо в приложении!). О найденных багах сообщайте в [Issues](https://github.com/mtpssss/ShulkerSync/issues).
 
 ---
 
-## 🇷🇺 Что нового в v2.0.3
+## 🇷🇺 Что нового в v2.1.0
 
-### Java: установка и точный подбор версии
-- **Починена установка Java (Eclipse Temurin 8 / 11 / 17 / 21 / 25):** автоматическая очистка битых/недокачанных папок `temurin-X`, резервные источники Adoptium (GA → EA → Assets API) и ретраи при блокировке файлов антивирусом Windows Defender.
-- **Исправлен выбор версии Java:** при включённом `Auto-Detect` серверы теперь строго выбирают **точную** требуемую major-версию Java под версию Minecraft (Java 8 для ≤1.16.5, Java 17 для 1.17–1.20.4, Java 21 для 1.20.5–1.21.x, Java 25 для 26.x+), а не случайную более новую.
-- **Автоустановка недостающей Java:** если нужная версия Java не найдена на ПК, ShulkerSync автоматически скачает и установит её перед запуском сервера.
+### Поддержка CurseForge + Modrinth с выбором источника и метками
+- **Переключатель источника в каталоге модов (`Both` | `Modrinth` | `CurseForge`):** ищите и скачивайте моды одновременно с Modrinth и CurseForge или выберите конкретную площадку.
+- **Подписи источников около каждого мода:** зелёный бейдж `Modrinth`, янтарный `CurseForge`, синий `Vault` (приватный GitHub Vault) и `Local JAR` отображаются в каталоге, окне деталей, выбранных модах и на странице модпака.
+- **Устойчивый 3-уровневый клиент CurseForge:** работает **без API-ключа** из коробки через встроенный прокси (`api.curse.tools` с автоматическим fallback на `mod.mcimirror.top`), а при желании можно указать свой официальный ключ в **Настройки → Расширенные → CurseForge API Key**.
+- **Полная совместимость с зависимостями и манифестами:** для CurseForge поддерживаются выбор версий, скриншоты, установка обязательных зависимостей в 1 клик, иконки и экспорт/импорт `.shulkermodpack.json`.
 
-### Модпаки: свои `.jar`-моды, распознавание и фильтр для сервера
-- **Загрузка своих `.jar`-модов (`Upload .jar`):** можно добавлять локальные моды прямо в модпак. Если мод есть на Modrinth — он автоматически опознаётся по SHA-1; если это приватный/кастомный мод — он загружается в ваш приватный GitHub Vault (`gh-vault://...`) для синхронизации между ПК и отправки друзьям.
-- **Автоопределение закинутых в папку модов (`Identify Mods`):** ShulkerSync сканирует `.jar`-файлы, вручную скопированные в папку `mods/`, и определяет их реальное название, версию, сторону (Client/Server) и ссылку через **Modrinth SHA-1 API** + чтение `fabric.mod.json` / `quilt.mod.json` / `mods.toml` / `neoforge.mods.toml` / `mcmod.info`.
-- **Автофильтрация client-only модов при установке на сервер:** при применении модпака к серверу автоматически отсеиваются клиентские моды (Sodium, Iris, ModMenu, Xaero и любые моды с `environment: "client"` / `clientSideOnly = true` / `server_side: "unsupported"`) — на сервер копируются только серверные и универсальные моды.
+### Тестирование и исправления Java
+- **Кнопка «Test Java» (`verify_java_runtime_cmd`):** в **Java & RAM** и **Настройки → Java** можно проверить любой бинарник Java вживую — проверка покажет точную версию, вендор, архитектуру и совместимость с выбранной версией Minecraft.
+- **Исправлен выбор и сохранение Java:**
+  - Автовыбор `Target Java Major Version` при смене версии Minecraft в создании сервера.
+  - Синхронизация полей формы при переключении между серверами.
+  - Полноценный индикатор прогресса загрузки Temurin внутри вкладки сервера.
+  - Исправлен баг с несколькими метками `DEFAULT` в списке Java-рантаймов; добавлены пути Semeru/AdoptOpenJDK и сортировка от Java 25 до Java 8.
+  - Добавлены автоматические unit-тесты на точный выбор Java для 1.16.5 / 1.20.1 / 1.21.4 / 26.1 и ручное переопределение.
 
-### Версия в интерфейсе
-- Исправлена захардкоженная версия в **Настройки → О программе** и на экране входа — теперь версия подтягивается динамически из текущей сборки (`v2.0.3`).
+### Новая функция: One-Click Crash Doctor и Server Autopilot
+- **One-Click Crash Doctor:** при падении сервера прямо в баннере диагностики появляются кнопки автоисправления в 1 клик:
+  - Принять EULA и перезапустить
+  - Установить и привязать нужную версию Java
+  - Переключиться на свободный порт
+  - Увеличить `-Xmx` на +1 ГБ при `OutOfMemoryError`
+  - Найти и отключить (`.disabled`) виновный или client-only мод прямо в папке `mods/`
+- **Вкладка `Autopilot` на странице сервера:**
+  - **Crash Watchdog:** автоперезапуск через 5 секунд после неожиданного краша (с лимитом попыток за 10 минут).
+  - **Scheduled Graceful Restart:** перезапуск по расписанию (4 / 6 / 12 / 24 ч) с предупреждениями игрокам (`5m / 60s / 10s`), `save-all` и автобэкапом мира перед рестартом.
+  - **Live World & Gamerule Quick Controls:** быстрые кнопки времени, погоды, сложности, `keepInventory`, `mobGriefing`, заморозки дня и `/say`-объявлений.
+
+### Глубокий аудит и исправление багов
+- **Настоящие ZIP-бэкапы и восстановление:** заглушки `BackupManager` заменены на реальную архивацию/восстановление (с защитой от zip-slip) в `<server_dir>/.shulkersync-backups/` с типами `Full`, `World Only`, `Config Only`, реальным размером файлов и удалением с диска.
+- **Хронологический порядок консоли:** новые логи теперь всегда внизу, а автопрокрутка корректно следует за последним выводом.
+- **Живой аптайм и RAM/CPU на Dashboard:** добавлен секундный тикер аптайма и исправлен пересчёт мегабайт в `formatBytes`.
+- **Чистая сборка Rust без предупреждений:** удалён мёртвый код (`start_file_watcher`, `modpack_files`), добавлены unit-тесты для CurseForge, Java, JAR-инспектора и Crash Doctor.
 
 ---
 
-## 🇬🇧 What's New in v2.0.3
+## 🇬🇧 What's New in v2.1.0
 
-- **Java Install & Selection Fixed:** Auto-cleans broken Temurin folders, adds Adoptium GA/EA/Assets fallbacks and Windows Defender rename retries, strictly matches the exact required Java major version per Minecraft release, and auto-installs missing required Java on server start.
-- **Custom `.jar` Mods, Auto-Identification & Vault Sync/Share:** Upload custom `.jar` mods directly into modpacks, auto-identify manually dropped `.jar` files via Modrinth SHA-1 hash lookup + local JAR metadata (`fabric.mod.json` / `mods.toml`), and sync/share non-Modrinth custom mods through your private GitHub Vault.
-- **Server-Side Mod Filtering:** Applying a modpack to a server automatically filters out client-only mods (both from Modrinth metadata and JAR internals) and reports how many were skipped.
-- **Dynamic App Version:** Fixed stale hardcoded `v2.0.1` badges across Settings and Onboarding.
+- **CurseForge + Modrinth Dual-Source Mods:** Switch between `Both`, `Modrinth`, and `CurseForge` in the mod browser, with clear source badges (`Modrinth`, `CurseForge`, `Vault`, `Local JAR`) on every mod card, detail modal, and modpack row. Works zero-config out of the box (optional official API key supported in **Settings → Advanced**).
+- **Java Verifier & Selection Fixes:** Added live **Test Java** verification, auto-matched Java major version on MC version change, synced server tab state, live download progress inside Server Detail, single-DEFAULT runtime store fix, and automated tests covering MC 1.16.5 through 26.1.
+- **One-Click Crash Doctor & Server Autopilot:** Crash banners now offer 1-click auto-fixes (EULA, Java, free port, RAM bump, disable offending/client-only mods). New **Autopilot** tab adds Crash Watchdog auto-restart, scheduled graceful restarts with in-game countdowns & pre-restart backups, and quick world/gamerule controls.
+- **Real ZIP Backups, Console Order & Live Telemetry:** Replaced stub backups with full ZIP archive/restore/list/delete, fixed reverse console log ordering, wired live RAM/CPU metrics & ticking uptime on Dashboard, and eliminated Rust dead-code warnings.
 
 ---
 
 ## 📦 Установка (Windows MSI)
-1. Скачайте **`ShulkerSync_2.0.3_x64_en-US.msi`** из раздела **Assets** ниже.
+1. Скачайте **`ShulkerSync_2.1.0_x64_en-US.msi`** из раздела **Assets** ниже.
 2. Запустите установщик (если Windows SmartScreen покажет предупреждение — нажмите **Подробнее → Выполнить в любом случае**).
 3. Переключить язык интерфейса на русский можно в **Settings → General → Interface Language**.

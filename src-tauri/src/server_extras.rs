@@ -353,6 +353,152 @@ pub async fn resolve_java_for_installer(
     cmd
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashFixAction {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub kind: String, // "accept_eula" | "install_java" | "switch_port" | "disable_mod" | "increase_ram"
+    pub value: Option<String>,
+}
+
+pub fn suggest_crash_fixes(
+    recent_lines: &[String],
+    config: Option<&ServerConfig>,
+    next_free_port: u16,
+) -> Vec<CrashFixAction> {
+    let combined = recent_lines.join("\n");
+    let lower = combined.to_lowercase();
+    let mut fixes: Vec<CrashFixAction> = Vec::new();
+
+    if lower.contains("you need to agree to the eula")
+        || lower.contains("failed to load eula.txt")
+        || lower.contains("go to eula.txt for more info")
+    {
+        fixes.push(CrashFixAction {
+            id: "accept_eula".to_string(),
+            label: "Accept EULA & Restart".to_string(),
+            description: "Writes eula=true into eula.txt and relaunches the server.".to_string(),
+            kind: "accept_eula".to_string(),
+            value: None,
+        });
+    }
+
+    if lower.contains("unsupportedclassversionerror") || lower.contains("class file version") {
+        let req = config
+            .map(|c| required_java_major_for_mc(&c.version))
+            .unwrap_or(21);
+        fixes.push(CrashFixAction {
+            id: format!("install_java_{}", req),
+            label: format!("Install & Bind Java {}", req),
+            description: format!(
+                "Downloads Eclipse Temurin Java {} and binds it as this server's runtime.",
+                req
+            ),
+            kind: "install_java".to_string(),
+            value: Some(req.to_string()),
+        });
+    }
+
+    if lower.contains("failed to bind to port")
+        || lower.contains("address already in use")
+        || lower.contains("bindexception")
+    {
+        let current_port = config.map(|c| c.port).unwrap_or(25565);
+        let target_port = if next_free_port == current_port {
+            current_port.saturating_add(1)
+        } else {
+            next_free_port
+        };
+        fixes.push(CrashFixAction {
+            id: format!("switch_port_{}", target_port),
+            label: format!("Switch Port to {}", target_port),
+            description: format!(
+                "Changes server-port from {} to free port {} in config and server.properties.",
+                current_port, target_port
+            ),
+            kind: "switch_port".to_string(),
+            value: Some(target_port.to_string()),
+        });
+    }
+
+    if lower.contains("outofmemoryerror") || lower.contains("java heap space") {
+        let cur_max_mb = config
+            .and_then(|c| parse_memory_mb(&c.memory_max))
+            .unwrap_or(2048);
+        let next_gb = (((cur_max_mb + 1024) as f64) / 1024.0).ceil().clamp(2.0, 32.0) as u64;
+        let next_arg = format!("{}G", next_gb);
+        fixes.push(CrashFixAction {
+            id: format!("increase_ram_{}", next_arg),
+            label: format!("Increase RAM to {}", next_arg),
+            description: format!(
+                "Raises maximum JVM heap (-Xmx) to {} to prevent OutOfMemory crashes.",
+                next_arg
+            ),
+            kind: "increase_ram".to_string(),
+            value: Some(next_arg),
+        });
+    }
+
+    let is_mod_crash = lower.contains("noclassdeffounderror: net/minecraft/client")
+        || lower.contains("classnotfoundexception: net.minecraft.client")
+        || lower.contains("invalid dist dedicated_server")
+        || lower.contains("mixinapplyerror")
+        || lower.contains("modloadingexception")
+        || lower.contains("incompatible mods found")
+        || lower.contains("cannot load class")
+        || lower.contains("environment type server");
+
+    if is_mod_crash {
+        if let Some(cfg) = config {
+            let mods_dir = Path::new(&cfg.server_dir).join("mods");
+            if mods_dir.is_dir() {
+                let mut added_files = std::collections::HashSet::new();
+                if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        if !file_name.to_lowercase().ends_with(".jar") {
+                            continue;
+                        }
+                        let info = inspect_jar_metadata(&path);
+                        let id_mentioned = info
+                            .mod_id
+                            .as_deref()
+                            .map(|mid| mid.len() >= 3 && lower.contains(&mid.to_lowercase()))
+                            .unwrap_or(false);
+                        if info.is_client_only || id_mentioned {
+                            if added_files.insert(file_name.clone()) {
+                                let reason = if info.is_client_only {
+                                    "Detected as client-only mod inside dedicated server."
+                                } else {
+                                    "Mentioned directly in the server crash log."
+                                };
+                                fixes.push(CrashFixAction {
+                                    id: format!("disable_mod_{}", file_name),
+                                    label: format!("Disable {}", info.name),
+                                    description: format!("{} Renames {} to .disabled.", reason, file_name),
+                                    kind: "disable_mod".to_string(),
+                                    value: Some(file_name),
+                                });
+                            }
+                        }
+                        if added_files.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fixes
+}
+
 // ==================== Crash Diagnostics ====================
 
 pub fn analyze_server_crash(
@@ -1842,6 +1988,7 @@ pub struct ModpackDiskModEntry {
     pub loader: String,
     pub server_side: String,
     pub on_disk: bool,
+    pub source: String,
 }
 
 pub fn list_modpack_mods_disk(pack_id: &str) -> Result<Vec<ModpackDiskModEntry>, String> {
@@ -1909,6 +2056,17 @@ pub fn list_modpack_mods_disk(pack_id: &str) -> Result<Vec<ModpackDiskModEntry>,
                         known.server_side.clone()
                     },
                     on_disk: true,
+                    source: if !known.source.is_empty() {
+                        known.source.clone()
+                    } else if known.project_id.starts_with("cf:") || known.url.contains("forgecdn.net") {
+                        "curseforge".to_string()
+                    } else if known.url.starts_with("gh-vault://") {
+                        "vault".to_string()
+                    } else if known.project_id.starts_with("custom:") || known.url.is_empty() {
+                        "custom".to_string()
+                    } else {
+                        "modrinth".to_string()
+                    },
                 });
             } else {
                 let stem = base_file_name
@@ -1925,6 +2083,7 @@ pub fn list_modpack_mods_disk(pack_id: &str) -> Result<Vec<ModpackDiskModEntry>,
                     loader: record.loader.clone(),
                     server_side: "required".to_string(),
                     on_disk: true,
+                    source: "custom".to_string(),
                 });
             }
         }
@@ -1963,6 +2122,17 @@ pub fn list_modpack_mods_disk(pack_id: &str) -> Result<Vec<ModpackDiskModEntry>,
                 m.server_side.clone()
             },
             on_disk: false,
+            source: if !m.source.is_empty() {
+                m.source.clone()
+            } else if m.project_id.starts_with("cf:") || m.url.contains("forgecdn.net") {
+                "curseforge".to_string()
+            } else if m.url.starts_with("gh-vault://") {
+                "vault".to_string()
+            } else if m.project_id.starts_with("custom:") || m.url.is_empty() {
+                "custom".to_string()
+            } else {
+                "modrinth".to_string()
+            },
         });
     }
 
@@ -2419,6 +2589,10 @@ pub struct ModrinthProjectDetails {
     pub gallery: Vec<ModrinthGalleryItem>,
     pub versions: Vec<ModrinthProjectVersion>,
     pub dependencies: Vec<ModrinthDependencyInfo>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub website_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2591,6 +2765,7 @@ pub async fn fetch_modrinth_project_details(
                                                     client_side: d_proj.client_side.clone(),
                                                     server_side: d_proj.server_side.clone(),
                                                     loader: loader.to_string(),
+                                                    source: "modrinth".to_string(),
                                                 });
                                             }
                                         }
@@ -2633,6 +2808,7 @@ pub async fn fetch_modrinth_project_details(
         })
         .collect();
 
+    let website_url = Some(format!("https://modrinth.com/mod/{}", project.slug));
     Ok(ModrinthProjectDetails {
         project_id: project.id,
         slug: project.slug,
@@ -2656,6 +2832,8 @@ pub async fn fetch_modrinth_project_details(
             .collect(),
         versions,
         dependencies,
+        source: "modrinth".to_string(),
+        website_url,
     })
 }
 
@@ -3307,6 +3485,7 @@ pub async fn identify_jars_with_modrinth(
                     client_side,
                     server_side,
                     loader: loader_hint.to_string(),
+                    source: "modrinth".to_string(),
                 }
             } else {
                 let short_hash: String = info.sha1.chars().take(10).collect();
@@ -3330,6 +3509,7 @@ pub async fn identify_jars_with_modrinth(
                     client_side: info.client_side,
                     server_side: info.server_side,
                     loader: loader_hint.to_string(),
+                    source: "custom".to_string(),
                 }
             }
         })
@@ -3440,5 +3620,136 @@ mod tests {
             None,
         );
         assert!(port_reason.contains("Port"));
+    }
+
+    #[test]
+    fn select_best_java_picks_exact_major_for_every_mc_era() {
+        let installs = vec![
+            JavaInstallation {
+                path: "C:\\Java\\jdk-25\\bin\\java.exe".to_string(),
+                version: "25.0.1".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: true,
+            },
+            JavaInstallation {
+                path: "C:\\Java\\jdk-21\\bin\\java.exe".to_string(),
+                version: "21.0.5".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: false,
+            },
+            JavaInstallation {
+                path: "C:\\Java\\jdk-17\\bin\\java.exe".to_string(),
+                version: "17.0.13".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: false,
+            },
+            JavaInstallation {
+                path: "C:\\Java\\jdk-8\\bin\\java.exe".to_string(),
+                version: "1.8.0_432".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: false,
+            },
+        ];
+
+        assert!(select_best_java(&installs, "1.16.5", None, "21", true).0.contains("jdk-8"));
+        assert!(select_best_java(&installs, "1.20.1", None, "25", true).0.contains("jdk-17"));
+        assert!(select_best_java(&installs, "1.21.4", None, "17", true).0.contains("jdk-21"));
+        assert!(select_best_java(&installs, "26.1", None, "21", true).0.contains("jdk-25"));
+    }
+
+    #[test]
+    fn select_best_java_respects_manual_override_when_auto_detect_disabled() {
+        let installs = vec![
+            JavaInstallation {
+                path: "C:\\Java\\jdk-21\\bin\\java.exe".to_string(),
+                version: "21.0.5".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: true,
+            },
+            JavaInstallation {
+                path: "C:\\Java\\jdk-17\\bin\\java.exe".to_string(),
+                version: "17.0.13".to_string(),
+                vendor: "Eclipse Adoptium".to_string(),
+                architecture: "x64".to_string(),
+                is_default: false,
+            },
+        ];
+
+        let (chosen, _) = select_best_java(&installs, "1.21.4", None, "17", false);
+        assert!(chosen.contains("jdk-17"));
+    }
+
+    #[test]
+    fn inspect_jar_metadata_detects_client_only_fabric_and_forge_mods() {
+        use std::io::Write;
+        let tmp_dir = std::env::temp_dir().join(format!("shulker-jar-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let fabric_jar = tmp_dir.join("test-client-fabric.jar");
+        {
+            let file = std::fs::File::create(&fabric_jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(br#"{"id":"myclientmod","name":"My Client Mod","version":"1.2.3","environment":"client"}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let f_info = inspect_jar_metadata(&fabric_jar);
+        assert!(f_info.is_client_only);
+        assert_eq!(f_info.server_side, "unsupported");
+        assert_eq!(f_info.name, "My Client Mod");
+
+        let forge_jar = tmp_dir.join("test-client-forge.jar");
+        {
+            let file = std::fs::File::create(&forge_jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("META-INF/mods.toml", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(br#"modId="clientforge"
+displayName="Client Forge Mod"
+version="2.0.0"
+clientSideOnly=true
+"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let fg_info = inspect_jar_metadata(&forge_jar);
+        assert!(fg_info.is_client_only);
+        assert_eq!(fg_info.name, "Client Forge Mod");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn suggest_crash_fixes_handles_eula_java_port_oom_and_client_mods() {
+        let eula = suggest_crash_fixes(
+            &["You need to agree to the EULA in order to run the server.".to_string()],
+            None,
+            25566,
+        );
+        assert!(eula.iter().any(|f| f.kind == "accept_eula"));
+
+        let java = suggest_crash_fixes(
+            &["java.lang.UnsupportedClassVersionError: compiled by a more recent version of the Java Runtime (class file version 65.0)".to_string()],
+            None,
+            25566,
+        );
+        assert!(java.iter().any(|f| f.kind == "install_java" && f.value.as_deref() == Some("21")));
+
+        let port = suggest_crash_fixes(
+            &["FAILED TO BIND TO PORT!".to_string()],
+            None,
+            25567,
+        );
+        assert!(port.iter().any(|f| f.kind == "switch_port" && f.value.as_deref() == Some("25567")));
+
+        let oom = suggest_crash_fixes(
+            &["java.lang.OutOfMemoryError: Java heap space".to_string()],
+            None,
+            25566,
+        );
+        assert!(oom.iter().any(|f| f.kind == "increase_ram"));
     }
 }

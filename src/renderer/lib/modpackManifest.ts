@@ -2,11 +2,14 @@ import { z } from 'zod';
 import { isTauri } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
+  fetchCurseForgeModFiles,
   fetchModrinthProjectVersions,
+  inferModSource,
   saveModpackManifestFile,
   type ModpackFolderRecord,
   type ModrinthModSelection,
   type ModrinthSide,
+  type ModSource,
 } from './minecraftApi';
 import type { ServerType } from './types';
 
@@ -21,6 +24,7 @@ export interface ModpackManifestModEntry {
   clientSide: ModrinthSide;
   serverSide: ModrinthSide;
   loader: ServerType;
+  source?: ModSource;
 }
 
 export interface ShulkerModpackManifest {
@@ -49,6 +53,7 @@ const ManifestModSchema = z
     clientSide: z.enum(['required', 'optional', 'unsupported']).catch('optional'),
     serverSide: z.enum(['required', 'optional', 'unsupported']).catch('optional'),
     loader: z.string().optional().nullable(),
+    source: z.string().optional().nullable(),
   })
   .passthrough();
 
@@ -98,6 +103,7 @@ export function buildModpackManifest(pack: ModpackFolderRecord): ShulkerModpackM
       clientSide: (mod.clientSide ?? 'optional') as ModrinthSide,
       serverSide: (mod.serverSide ?? 'optional') as ModrinthSide,
       loader: (mod.loader || pack.loader) as ServerType,
+      source: inferModSource(mod),
     })),
   };
 }
@@ -169,6 +175,7 @@ export function parseModpackManifestText(rawText: string): ShulkerModpackManifes
       clientSide: mod.clientSide,
       serverSide: mod.serverSide,
       loader: ((mod.loader || loader) as ServerType),
+      source: inferModSource({ source: mod.source, projectId: mod.projectId, url: mod.url || mod.downloadUrl }),
     })),
   };
 }
@@ -213,17 +220,21 @@ export async function resolveManifestModsForDownload(
         clientSide: mod.clientSide,
         serverSide: mod.serverSide,
         loader: mod.loader || manifest.loader,
+        source: inferModSource(mod),
       });
       continue;
     }
 
     if (mod.projectId) {
       try {
-        const versions = await fetchModrinthProjectVersions(
-          mod.projectId,
-          manifest.minecraftVersion,
-          manifest.loader,
-        );
+        const isCf = mod.source === 'curseforge' || mod.projectId.startsWith('cf:');
+        const versions = isCf
+          ? await fetchCurseForgeModFiles(mod.projectId, manifest.minecraftVersion, manifest.loader)
+          : await fetchModrinthProjectVersions(
+              mod.projectId,
+              manifest.minecraftVersion,
+              manifest.loader,
+            );
         const match =
           (mod.versionId ? versions.find(v => v.id === mod.versionId) : undefined) ??
           versions.find(v => v.versionType === 'release') ??
@@ -243,6 +254,7 @@ export async function resolveManifestModsForDownload(
             clientSide: mod.clientSide,
             serverSide: mod.serverSide,
             loader: manifest.loader,
+            source: isCf ? 'curseforge' : 'modrinth',
           });
           continue;
         }

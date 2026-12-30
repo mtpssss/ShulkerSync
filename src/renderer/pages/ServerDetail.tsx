@@ -31,6 +31,7 @@ import {
   Search,
   Shield,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Swords,
@@ -72,8 +73,11 @@ import { useServerEventsStore } from '../lib/serverEvents';
 import { useToast } from '../components/ui/Toast';
 import {
   acceptServerEula,
+  applyCrashFix,
   detectJavaInstallations,
   downloadJava,
+  getCrashFixes,
+  getServerAutopilot,
   getServerPlayers,
   getServerTunnelStatuses,
   inspectServerPlayer,
@@ -84,6 +88,7 @@ import {
   readServerProperties,
   restartServer,
   runPlayerAction,
+  saveServerAutopilot,
   saveServerProperties,
   sendServerCommand,
   startServer,
@@ -92,12 +97,16 @@ import {
   stopServerTunnel,
   testDuckDns,
   updateServer as updateServerCommand,
+  verifyJavaRuntime,
   type PlayerActionType,
 } from '../lib/minecraftApi';
-import { JAVA_VERSIONS, JAVA_VERSION_INFO } from '../lib/types';
+import { JAVA_VERSIONS, JAVA_VERSION_INFO, requiredJavaMajorForMc } from '../lib/types';
 import type {
+  CrashFixAction,
   DomainAccessMode,
   JavaInstallation,
+  JavaVerificationResult,
+  ServerAutopilotConfig,
   ServerConfig,
   ServerFileEntry,
   ServerPlayerRecord,
@@ -115,6 +124,7 @@ export type ServerDetailTabId =
   | 'backups'
   | 'sync'
   | 'java'
+  | 'autopilot'
   | 'logs';
 
 const SERVER_TABS: Array<{
@@ -131,6 +141,7 @@ const SERVER_TABS: Array<{
   { id: 'backups', label: 'Backups', icon: Database },
   { id: 'sync', label: 'Git Sync', icon: GitBranch },
   { id: 'java', label: 'Java & RAM', icon: Cpu },
+  { id: 'autopilot', label: 'Autopilot', icon: Sparkles },
 ];
 
 export function ServerDetailPage() {
@@ -141,6 +152,8 @@ export function ServerDetailPage() {
   const { addToast } = useToast();
   const [copiedAddr, setCopiedAddr] = useState(false);
   const [tunnelStatus, setTunnelStatus] = useState<ServerTunnelStatus | null>(null);
+  const [crashFixes, setCrashFixes] = useState<CrashFixAction[]>([]);
+  const [applyingFixId, setApplyingFixId] = useState<string | null>(null);
 
   const server = serverId ? servers[serverId] : undefined;
   const status = serverId ? statuses[serverId] : undefined;
@@ -182,6 +195,7 @@ export function ServerDetailPage() {
       'backups',
       'sync',
       'java',
+      'autopilot',
       'logs',
     ];
     return valid.includes(tab as ServerDetailTabId)
@@ -222,6 +236,39 @@ export function ServerDetailPage() {
 
   const state = status?.state || 'stopped';
   const isRunning = state === 'running';
+
+  useEffect(() => {
+    if (!serverId || !isTauri() || (state !== 'error' && !status?.crashReason)) {
+      setCrashFixes([]);
+      return;
+    }
+    let active = true;
+    getCrashFixes(serverId)
+      .then(list => {
+        if (active) setCrashFixes(list);
+      })
+      .catch(() => {
+        if (active) setCrashFixes([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverId, state, status?.crashReason]);
+
+  const handleApplyCrashFix = async (fix: CrashFixAction) => {
+    if (!server) return;
+    setApplyingFixId(fix.id);
+    try {
+      const msg = await applyCrashFix(server.id, fix.kind, fix.value);
+      addToast({ type: 'success', title: `Crash Doctor: ${fix.label}`, message: msg });
+      setCrashFixes([]);
+      await handleStart();
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Auto-fix failed', message: String(cause) });
+    } finally {
+      setApplyingFixId(null);
+    }
+  };
   const acl = server.aclPermissions;
   const allowStartStop = acl ? acl.canStartStop : true;
   const allowEdit = acl ? acl.canEditConfigMods : true;
@@ -589,6 +636,37 @@ export function ServerDetailPage() {
                 {status.crashDetails.join('\n')}
               </pre>
             )}
+
+            {crashFixes.length > 0 && (
+              <div className="space-y-2 border-t border-semantic-error/25 pt-3">
+                <p className="font-mono text-[10px] uppercase tracking-widest text-text-secondary flex items-center gap-1.5">
+                  <Wand2 className="h-3.5 w-3.5 text-accent-primary" />
+                  One-Click Crash Doctor
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {crashFixes.map(fix => (
+                    <Button
+                      key={fix.id}
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      disabled={applyingFixId !== null || !allowEdit}
+                      leftIcon={
+                        applyingFixId === fix.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )
+                      }
+                      title={fix.description}
+                      onClick={() => void handleApplyCrashFix(fix)}
+                    >
+                      {applyingFixId === fix.id ? 'Fixing…' : fix.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -682,6 +760,14 @@ export function ServerDetailPage() {
                 allowEdit={allowEdit}
                 isRunning={isRunning}
                 onSaved={updates => updateServer(server.id, updates)}
+              />
+            )}
+            {activeTab === 'autopilot' && (
+              <ServerAutopilotTab
+                server={server}
+                allowEdit={allowEdit}
+                allowManage={allowStartStop}
+                isRunning={isRunning}
               />
             )}
           </motion.div>
@@ -2638,8 +2724,44 @@ function ServerJavaRamTab({
   const [jvmArgsText, setJvmArgsText] = useState((server.jvmArgs || []).join('\n'));
   const [detectedJavas, setDetectedJavas] = useState<JavaInstallation[]>([]);
   const [downloadingVer, setDownloadingVer] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<number>(0);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyResult, setVerifyResult] = useState<JavaVerificationResult | null>(null);
   const [saving, setSaving] = useState(false);
   const { addToast } = useToast();
+  const requiredMajor = requiredJavaMajorForMc(server.version);
+
+  // Sync local form state when switching between servers
+  useEffect(() => {
+    setMinMem(server.memory.min);
+    setMaxMem(server.memory.max);
+    setAutoDetect(server.java.autoDetect);
+    setJavaVersion(server.java.version);
+    setJavaPath(server.java.path || '');
+    setJvmArgsText((server.jvmArgs || []).join('\n'));
+    setVerifyResult(null);
+  }, [server.id]);
+
+  // Listen to live Java download progress
+  useEffect(() => {
+    if (!isTauri() || !downloadingVer) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<{ version: string; progress: number; stage: string }>(
+      'java-download-progress',
+      event => {
+        if (!active || event.payload.version !== downloadingVer) return;
+        setDownloadProgress(event.payload.progress);
+      },
+    ).then(stop => {
+      if (active) unlisten = stop;
+      else stop();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [downloadingVer]);
 
   const refreshJavas = useCallback(() => {
     if (!isTauri()) return;
@@ -2654,6 +2776,7 @@ function ServerJavaRamTab({
 
   const handleInstallJava = async (ver: string) => {
     setDownloadingVer(ver);
+    setDownloadProgress(0);
     try {
       const binaryPath = await downloadJava(ver);
       setJavaVersion(ver);
@@ -2672,6 +2795,30 @@ function ServerJavaRamTab({
       });
     } finally {
       setDownloadingVer(null);
+      setDownloadProgress(0);
+    }
+  };
+
+  const handleTestJava = async () => {
+    if (!isTauri()) return;
+    setVerifying(true);
+    setVerifyResult(null);
+    try {
+      const res = await verifyJavaRuntime({
+        serverId: server.id,
+        javaPath: autoDetect ? null : javaPath.trim() || null,
+        mcVersion: server.version,
+      });
+      setVerifyResult(res);
+      addToast({
+        type: res.valid && res.compatible ? 'success' : res.valid ? 'warning' : 'error',
+        title: res.valid ? `Java ${res.version} (${res.vendor})` : 'Java verification failed',
+        message: res.message,
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not verify Java', message: String(cause) });
+    } finally {
+      setVerifying(false);
     }
   };
 
@@ -2749,14 +2896,64 @@ function ServerJavaRamTab({
                 label="Target Java Major Version"
                 value={javaVersion}
                 disabled={!allowEdit}
-                onChange={e => setJavaVersion(e.target.value)}
+                onChange={e => {
+                  const nextVer = e.target.value;
+                  setJavaVersion(nextVer);
+                  if (!autoDetect) {
+                    const match = detectedJavas.find(j => {
+                      const raw = j.version.startsWith('1.') ? j.version.split('.')[1] : j.version.split('.')[0];
+                      return raw === nextVer;
+                    });
+                    setJavaPath(match ? match.path : '');
+                  }
+                }}
                 options={JAVA_VERSIONS.map(v => ({
                   value: v,
                   label: JAVA_VERSION_INFO[v]
-                    ? `${JAVA_VERSION_INFO[v].label} · ${JAVA_VERSION_INFO[v].mcRange}`
+                    ? `${JAVA_VERSION_INFO[v].label} · ${JAVA_VERSION_INFO[v].mcRange}${v === requiredMajor ? ' (Recommended)' : ''}`
                     : `Java ${v}`,
                 }))}
               />
+
+              {/* Live Java Resolution & Test Panel */}
+              <div className="rounded-xl border border-border-primary bg-bg-primary/60 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-text-secondary">
+                    MC <strong className="text-text-primary">{server.version}</strong> requires{' '}
+                    <Badge variant="primary" size="sm">Java {requiredMajor}</Badge>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={verifying}
+                    leftIcon={
+                      verifying ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                      )
+                    }
+                    onClick={() => void handleTestJava()}
+                  >
+                    {verifying ? 'Testing…' : 'Test Java'}
+                  </Button>
+                </div>
+                {verifyResult && (
+                  <p
+                    className={cn(
+                      'rounded-lg border px-2.5 py-1.5 font-mono text-[11px]',
+                      verifyResult.valid && verifyResult.compatible
+                        ? 'border-semantic-success/35 bg-semantic-success/10 text-semantic-success'
+                        : verifyResult.valid
+                          ? 'border-semantic-warning/35 bg-semantic-warning/10 text-semantic-warning'
+                          : 'border-semantic-error/35 bg-semantic-error/10 text-semantic-error',
+                    )}
+                  >
+                    {verifyResult.message}
+                  </p>
+                )}
+              </div>
 
               {!autoDetect && (
                 <Input
@@ -2789,7 +2986,7 @@ function ServerJavaRamTab({
                         ) : undefined
                       }
                     >
-                      {downloadingVer === ver ? `Installing Java ${ver}…` : `Install Java ${ver}`}
+                      {downloadingVer === ver ? `Java ${ver}: ${downloadProgress}%` : `Install Java ${ver}`}
                     </Button>
                   ))}
                 </div>
@@ -2812,7 +3009,11 @@ function ServerJavaRamTab({
                         key={inst.path}
                         type="button"
                         onClick={() => {
+                          const major = inst.version.startsWith('1.')
+                            ? inst.version.split('.')[1]
+                            : inst.version.split('.')[0];
                           setJavaPath(inst.path);
+                          if (JAVA_VERSIONS.includes(major)) setJavaVersion(major);
                           setAutoDetect(false);
                         }}
                         className={cn(
@@ -2865,6 +3066,249 @@ function ServerJavaRamTab({
               </div>
             </div>
           </div>
+        </div>
+      </InteractiveGlassCard>
+    </div>
+  );
+}
+
+// ========================================
+// Server Autopilot & Live World Controls Tab
+// ========================================
+
+function ServerAutopilotTab({
+  server,
+  allowEdit,
+  allowManage,
+  isRunning,
+}: {
+  server: ServerConfig;
+  allowEdit: boolean;
+  allowManage: boolean;
+  isRunning: boolean;
+}) {
+  const { addToast } = useToast();
+  const [config, setConfig] = useState<ServerAutopilotConfig>({
+    autoRestartOnCrash: false,
+    maxCrashRestarts: 3,
+    scheduledRestartHours: 0,
+    backupBeforeRestart: true,
+    warnPlayersBeforeRestart: true,
+  });
+  const [saving, setSaving] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const [sendingCmd, setSendingCmd] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    getServerAutopilot(server.id)
+      .then(setConfig)
+      .catch(() => {});
+  }, [server.id]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const saved = await saveServerAutopilot(server.id, config);
+      setConfig(saved);
+      addToast({
+        type: 'success',
+        title: 'Autopilot settings saved',
+        message: saved.autoRestartOnCrash
+          ? `Crash watchdog active (up to ${saved.maxCrashRestarts} restarts / 10m).`
+          : 'Updated server automation settings.',
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not save Autopilot', message: String(cause) });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runLiveCommand = async (cmd: string, label: string) => {
+    if (!isRunning) {
+      addToast({ type: 'warning', title: 'Server is offline', message: 'Start the server first to run live world commands.' });
+      return;
+    }
+    setSendingCmd(cmd);
+    try {
+      await sendServerCommand(server.id, cmd);
+      addToast({ type: 'success', title: label, message: `Sent: /${cmd}` });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Command failed', message: String(cause) });
+    } finally {
+      setSendingCmd(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Crash Watchdog & Scheduled Restarts */}
+      <InteractiveGlassCard padding="lg" tiltDegree={1.5}>
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-border-secondary bg-bg-tertiary/75">
+                <Sparkles className="h-5 w-5 text-accent-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-text-primary">Server Autopilot</h2>
+                <p className="text-xs text-text-muted">
+                  Automatic crash watchdog recovery, scheduled graceful restarts with player countdowns, and pre-restart world backups.
+                </p>
+              </div>
+            </div>
+            <Badge variant={config.autoRestartOnCrash || config.scheduledRestartHours > 0 ? 'success' : 'neutral'} size="sm">
+              {config.autoRestartOnCrash || config.scheduledRestartHours > 0 ? 'ACTIVE' : 'MANUAL'}
+            </Badge>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/35 p-4 space-y-4">
+              <Switch
+                checked={config.autoRestartOnCrash}
+                disabled={!allowEdit}
+                onChange={e => setConfig(prev => ({ ...prev, autoRestartOnCrash: e.target.checked }))}
+                label="Crash Watchdog Auto-Restart"
+                description="Automatically relaunches the server 5 seconds after an unexpected crash."
+              />
+              <Select
+                label="Max Restarts per 10 Minutes"
+                value={String(config.maxCrashRestarts)}
+                disabled={!allowEdit || !config.autoRestartOnCrash}
+                onChange={e => setConfig(prev => ({ ...prev, maxCrashRestarts: Number(e.target.value) }))}
+                options={[1, 2, 3, 5, 10].map(v => ({ value: String(v), label: `${v} attempt${v === 1 ? '' : 's'}` }))}
+              />
+            </div>
+
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/35 p-4 space-y-4">
+              <Select
+                label="Scheduled Graceful Restart"
+                value={String(config.scheduledRestartHours)}
+                disabled={!allowEdit}
+                onChange={e => setConfig(prev => ({ ...prev, scheduledRestartHours: Number(e.target.value) }))}
+                options={[
+                  { value: '0', label: 'Off (Manual restarts only)' },
+                  { value: '4', label: 'Every 4 hours' },
+                  { value: '6', label: 'Every 6 hours' },
+                  { value: '12', label: 'Every 12 hours' },
+                  { value: '24', label: 'Every 24 hours' },
+                ]}
+              />
+              <div className="space-y-2">
+                <Switch
+                  checked={config.backupBeforeRestart}
+                  disabled={!allowEdit || config.scheduledRestartHours === 0}
+                  onChange={e => setConfig(prev => ({ ...prev, backupBeforeRestart: e.target.checked }))}
+                  label="World backup before scheduled restart"
+                />
+                <Switch
+                  checked={config.warnPlayersBeforeRestart}
+                  disabled={!allowEdit || config.scheduledRestartHours === 0}
+                  onChange={e => setConfig(prev => ({ ...prev, warnPlayersBeforeRestart: e.target.checked }))}
+                  label="Send 5m / 60s / 10s in-game countdown"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end border-t border-border-primary pt-3">
+            <Button
+              variant="primary"
+              disabled={!allowEdit || saving}
+              loading={saving}
+              leftIcon={<Save className="h-4 w-4" />}
+              onClick={() => void handleSave()}
+            >
+              Save Autopilot
+            </Button>
+          </div>
+        </div>
+      </InteractiveGlassCard>
+
+      {/* Live World & Gamerule Quick Controls */}
+      <InteractiveGlassCard padding="lg" tiltDegree={1.5}>
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-text-primary">Live World &amp; Gamerule Quick Controls</h3>
+              <p className="text-xs text-text-muted">
+                One-click commands dispatched directly to your running server console.
+              </p>
+            </div>
+            <Badge variant={isRunning ? 'success' : 'neutral'} size="sm">
+              {isRunning ? 'LIVE' : 'OFFLINE'}
+            </Badge>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-3">
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/30 p-3.5 space-y-2">
+              <span className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">Time</span>
+              <div className="flex flex-wrap gap-1.5">
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('time set day', 'Set Time to Day')}>Day</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('time set noon', 'Set Time to Noon')}>Noon</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('time set night', 'Set Time to Night')}>Night</Button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/30 p-3.5 space-y-2">
+              <span className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">Weather</span>
+              <div className="flex flex-wrap gap-1.5">
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('weather clear', 'Cleared Weather')}>Clear</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('weather rain', 'Started Rain')}>Rain</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('weather thunder', 'Started Thunder')}>Thunder</Button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/30 p-3.5 space-y-2">
+              <span className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">Difficulty</span>
+              <div className="flex flex-wrap gap-1.5">
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('difficulty peaceful', 'Peaceful')}>Peaceful</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('difficulty easy', 'Easy')}>Easy</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('difficulty normal', 'Normal')}>Normal</Button>
+                <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning || sendingCmd !== null} onClick={() => void runLiveCommand('difficulty hard', 'Hard')}>Hard</Button>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-border-primary bg-bg-tertiary/30 p-3.5 space-y-2">
+            <span className="block font-mono text-[10px] uppercase tracking-wider text-text-muted">Gamerules</span>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule keepInventory true', 'KeepInventory ON')}>KeepInventory ON</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule keepInventory false', 'KeepInventory OFF')}>KeepInventory OFF</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule mobGriefing false', 'MobGriefing OFF')}>MobGriefing OFF</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule mobGriefing true', 'MobGriefing ON')}>MobGriefing ON</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule doDaylightCycle false', 'Freeze Daylight')}>Freeze Time</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('gamerule doDaylightCycle true', 'Resume Daylight')}>Resume Time</Button>
+              <Button size="sm" variant="secondary" disabled={!allowManage || !isRunning} onClick={() => void runLiveCommand('save-all', 'World Saved')}>Force save-all</Button>
+            </div>
+          </div>
+
+          <form
+            className="flex flex-wrap items-center gap-2.5 pt-1"
+            onSubmit={e => {
+              e.preventDefault();
+              const msg = announcement.trim();
+              if (!msg) return;
+              void runLiveCommand(`say ${msg}`, 'Broadcast sent').then(() => setAnnouncement(''));
+            }}
+          >
+            <Input
+              placeholder="Broadcast an in-game announcement to all players (/say)…"
+              value={announcement}
+              onChange={e => setAnnouncement(e.target.value)}
+              disabled={!allowManage || !isRunning}
+              className="min-w-[240px] flex-1"
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!allowManage || !isRunning || !announcement.trim()}
+              leftIcon={<Send className="h-3.5 w-3.5" />}
+            >
+              Broadcast
+            </Button>
+          </form>
         </div>
       </InteractiveGlassCard>
     </div>

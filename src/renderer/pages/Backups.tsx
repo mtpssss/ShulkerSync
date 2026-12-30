@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Database,
@@ -32,8 +32,16 @@ import {
   GlobalServerSwitcherBar,
   useResolvedServer,
 } from '../components/minecraft/ActiveServerContext';
-import { useBackupsStore } from '../lib/store';
+import { useBackupsStore, useServersStore } from '../lib/store';
 import { useToast } from '../components/ui/Toast';
+import {
+  createServerBackup,
+  deleteServerBackup,
+  listServerBackups,
+  openLocalFolder,
+  restoreServerBackup,
+} from '../lib/minecraftApi';
+import { isTauri } from '@tauri-apps/api/core';
 import { formatDateTime, formatBytes, formatRelativeTime, formatDuration, generateId } from '../lib/utils';
 import type { BackupInfo, BackupType, BackupStatus, ScheduledTask } from '../lib/types';
 
@@ -95,14 +103,38 @@ interface BackupsViewProps {
 
 function BackupsView({ server, backups, tasks }: BackupsViewProps) {
   const { addToast } = useToast();
-  const { addBackup, deleteBackup, updateTask, deleteTask } = useBackupsStore();
-  const [creating, setCreating] = useState(false);
+  const { addBackup, deleteBackup, setBackups, updateTask, deleteTask } = useBackupsStore();
+  const serverDir = useServersStore(state => state.servers[server.id]?.serverDir || '');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [createType, setCreateType] = useState<BackupType>('full');
   const [createName, setCreateName] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | BackupStatus>('all');
   const [filterType, setFilterType] = useState<'all' | BackupType>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
+
+  const refreshBackups = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const items = await listServerBackups(server.id);
+      setBackups(
+        server.id,
+        items.map(item => ({
+          ...item,
+          startedAt: new Date(item.startedAt),
+          completedAt: item.completedAt ? new Date(item.completedAt) : undefined,
+        })),
+      );
+    } catch {
+      // ignore if folder not created yet
+    }
+  }, [server.id, setBackups]);
+
+  useEffect(() => {
+    void refreshBackups();
+  }, [refreshBackups]);
 
   const filteredBackups = useMemo(() => {
     return backups
@@ -120,33 +152,42 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
   }), [backups]);
 
   const handleCreateBackup = async () => {
-    setCreating(true);
+    setSubmitting(true);
+    const newBackup: BackupInfo = {
+      id: generateId('bkp_'),
+      serverId: server.id,
+      name: createName.trim() || `${createType} backup ${formatDateTime(new Date())}`,
+      type: createType,
+      status: 'running',
+      path: '',
+      size: 0,
+      worlds: [],
+      startedAt: new Date(),
+      metadata: {},
+    };
     try {
-      const newBackup: BackupInfo = {
-        id: generateId('bkp_'),
-        serverId: server.id,
-        name: createName || `${createType} backup ${formatDateTime(new Date())}`,
-        type: createType,
-        status: 'pending',
-        path: '',
-        size: 0,
-        worlds: [],
-        startedAt: new Date(),
-        metadata: {},
-      };
-      
-      // Dispatch Tauri event
-      window.dispatchEvent(new CustomEvent('create-backup', {
-        detail: { serverId: server.id, backup: newBackup }
-      }));
-
-      addBackup(newBackup);
-      addToast({ type: 'success', title: 'Backup started', message: `${newBackup.name} is being created` });
+      if (isTauri()) {
+        const completed = await createServerBackup(server.id, newBackup);
+        addBackup({
+          ...completed,
+          startedAt: new Date(completed.startedAt),
+          completedAt: completed.completedAt ? new Date(completed.completedAt) : new Date(),
+        });
+        addToast({
+          type: 'success',
+          title: 'Backup created',
+          message: `${completed.name} (${formatBytes(completed.size)})`,
+        });
+      } else {
+        addBackup({ ...newBackup, status: 'completed', completedAt: new Date() });
+        addToast({ type: 'success', title: 'Backup created (preview)' });
+      }
       setCreateName('');
-      setCreating(false);
+      setModalOpen(false);
     } catch (error) {
       addToast({ type: 'error', title: 'Failed to create backup', message: String(error) });
-      setCreating(false);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -154,24 +195,46 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
     setDeleteConfirm(id);
   };
 
-  const confirmDelete = () => {
-    if (deleteConfirm) {
+  const confirmDelete = async () => {
+    if (!deleteConfirm) return;
+    try {
+      if (isTauri()) {
+        await deleteServerBackup(server.id, deleteConfirm);
+      }
       deleteBackup(server.id, deleteConfirm);
       addToast({ type: 'success', title: 'Backup deleted' });
+    } catch (error) {
+      addToast({ type: 'error', title: 'Failed to delete backup', message: String(error) });
+    } finally {
       setDeleteConfirm(null);
     }
   };
 
-  const handleRestore = (backup: BackupInfo) => {
-    window.dispatchEvent(new CustomEvent('restore-backup', {
-      detail: { serverId: server.id, backupId: backup.id }
-    }));
-    addToast({ type: 'success', title: 'Restore started', message: `Restoring from ${backup.name}` });
+  const handleRestore = async (backup: BackupInfo) => {
+    setRestoringId(backup.id);
+    try {
+      if (isTauri()) {
+        await restoreServerBackup(server.id, backup.id);
+      }
+      addToast({ type: 'success', title: 'Backup restored', message: `Restored from ${backup.name}` });
+    } catch (error) {
+      addToast({ type: 'error', title: 'Restore failed', message: String(error) });
+    } finally {
+      setRestoringId(null);
+    }
   };
 
   const handleDownload = (backup: BackupInfo) => {
-    // Would download from S3 or local
-    addToast({ type: 'info', title: 'Download started', message: `${backup.name}` });
+    if (backup.path && isTauri()) {
+      const folder = backup.path.replace(/[\\/][^\\/]+$/, '');
+      void openLocalFolder(folder).catch(err =>
+        addToast({ type: 'error', title: 'Could not open folder', message: String(err) }),
+      );
+      return;
+    }
+    if (serverDir && isTauri()) {
+      void openLocalFolder(`${serverDir}\\.shulkersync-backups`).catch(() => {});
+    }
   };
 
   const getStatusConfig = (status: BackupStatus) => {
@@ -209,10 +272,10 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
           variant="primary"
           leftIcon={<Plus className="w-4 h-4" />}
           menuItems={[
-            { label: 'Full Backup', onClick: () => { setCreateType('full'); setCreating(true); }, icon: <Database className="w-4 h-4" /> },
-            { label: 'Incremental', onClick: () => { setCreateType('incremental'); setCreating(true); }, icon: <Upload className="w-4 h-4" /> },
-            { label: 'World Only', onClick: () => { setCreateType('world_only'); setCreating(true); }, icon: <Globe className="w-4 h-4" /> },
-            { label: 'Config Only', onClick: () => { setCreateType('config_only'); setCreating(true); }, icon: <Settings className="w-4 h-4" /> },
+            { label: 'Full Backup', onClick: () => { setCreateType('full'); setModalOpen(true); }, icon: <Database className="w-4 h-4" /> },
+            { label: 'Incremental', onClick: () => { setCreateType('incremental'); setModalOpen(true); }, icon: <Upload className="w-4 h-4" /> },
+            { label: 'World Only', onClick: () => { setCreateType('world_only'); setModalOpen(true); }, icon: <Globe className="w-4 h-4" /> },
+            { label: 'Config Only', onClick: () => { setCreateType('config_only'); setModalOpen(true); }, icon: <Settings className="w-4 h-4" /> },
           ]}
         >
           New Backup
@@ -313,7 +376,7 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
             <Database className="w-12 h-12 text-text-muted/50 mx-auto mb-3" />
             <h3 className="text-base font-semibold text-text-primary mb-1">No backups found</h3>
             <p className="text-sm text-text-muted mb-5">Create your first backup snapshot to protect your world.</p>
-            <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setCreating(true)}>
+            <Button variant="primary" leftIcon={<Plus className="w-4 h-4" />} onClick={() => setModalOpen(true)}>
               Create Backup
             </Button>
           </div>
@@ -351,8 +414,18 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
                     <div className="flex items-center gap-1.5 flex-shrink-0">
                       {backup.status === 'completed' && (
                         <>
-                          <Button variant="ghost" size="icon" onClick={() => handleRestore(backup)} aria-label="Restore">
-                            <RotateCcw className="w-4 h-4" />
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={restoringId === backup.id}
+                            onClick={() => void handleRestore(backup)}
+                            aria-label="Restore"
+                          >
+                            {restoringId === backup.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-4 h-4" />
+                            )}
                           </Button>
                           <Button variant="ghost" size="icon" onClick={() => handleDownload(backup)} aria-label="Download">
                             <Download className="w-4 h-4" />
@@ -383,10 +456,10 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
       </Card>
 
       {/* Create Backup Modal */}
-      {creating && (
+      {modalOpen && (
         <Modal
-          isOpen={creating}
-          onClose={() => { setCreating(false); setCreateName(''); }}
+          isOpen={modalOpen}
+          onClose={() => { if (!submitting) { setModalOpen(false); setCreateName(''); } }}
           title="Create Backup"
           size="md"
         >
@@ -410,8 +483,8 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
             />
           </div>
           <Modal.Footer>
-            <Button variant="secondary" onClick={() => { setCreating(false); setCreateName(''); }}>Cancel</Button>
-            <Button variant="primary" onClick={handleCreateBackup} loading={creating}>Create Backup</Button>
+            <Button variant="secondary" disabled={submitting} onClick={() => { setModalOpen(false); setCreateName(''); }}>Cancel</Button>
+            <Button variant="primary" onClick={() => void handleCreateBackup()} loading={submitting}>Create Backup</Button>
           </Modal.Footer>
         </Modal>
       )}
@@ -420,7 +493,7 @@ function BackupsView({ server, backups, tasks }: BackupsViewProps) {
       <ConfirmDialog
         isOpen={!!deleteConfirm}
         onClose={() => setDeleteConfirm(null)}
-        onConfirm={confirmDelete}
+        onConfirm={() => void confirmDelete()}
         title="Delete Backup"
         message="Are you sure you want to delete this backup? This action cannot be undone."
         variant="danger"

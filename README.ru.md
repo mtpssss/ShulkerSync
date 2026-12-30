@@ -6,8 +6,8 @@
 
 [🇬🇧 English](README.md) | **🇷🇺 Русский**
 
-**Менеджер серверов Minecraft и конструктор сборок Modrinth без сторонних серверов**  
-*Синхронизация миров через GitHub · Домены Playit.gg и DuckDNS · Друзья и ACL · Discord RPC · Автообновления*
+**Менеджер серверов Minecraft и конструктор сборок (Modrinth + CurseForge) без сторонних серверов**  
+*Синхронизация через GitHub · Playit.gg и DuckDNS · Друзья и ACL · Настоящие ZIP-бэкапы · Crash Doctor и Autopilot · Discord RPC*
 
 [![Сборка и релиз MSI](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml/badge.svg)](https://github.com/mtpssss/ShulkerSync/actions/workflows/build.yml)
 [![Последний релиз](https://img.shields.io/github/v/release/mtpssss/ShulkerSync?label=release&style=flat&color=111114)](https://github.com/mtpssss/ShulkerSync/releases/latest)

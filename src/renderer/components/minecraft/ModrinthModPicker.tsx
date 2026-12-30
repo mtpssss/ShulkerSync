@@ -23,14 +23,48 @@ import { SafeImage } from '../ui/SafeImage';
 import {
   getLatestCompatibleMod,
   getModrinthProjectDetails,
+  inferModSource,
   openExternalUrl,
+  searchCurseForgeMods,
   searchModrinthMods,
 } from '../../lib/minecraftApi';
 import type {
   ModrinthModSelection,
   ModrinthProjectDetails,
   ModrinthProjectHit,
+  ModSource,
 } from '../../lib/minecraftApi';
+
+type CatalogSourceFilter = 'both' | 'modrinth' | 'curseforge';
+
+function ModSourceBadge({ source }: { source: ModSource }) {
+  if (source === 'curseforge') {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-amber-400">
+        CurseForge
+      </span>
+    );
+  }
+  if (source === 'vault') {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-md border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-sky-400">
+        Vault
+      </span>
+    );
+  }
+  if (source === 'custom') {
+    return (
+      <span className="inline-flex shrink-0 items-center rounded-md border border-border-secondary bg-bg-tertiary px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-text-secondary">
+        Local JAR
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex shrink-0 items-center rounded-md border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-emerald-400">
+      Modrinth
+    </span>
+  );
+}
 import type { ServerType } from '../../lib/types';
 
 interface ModrinthModPickerProps {
@@ -70,6 +104,7 @@ export function ModrinthModPicker({
   onRemove,
   onRemoveMany,
 }: ModrinthModPickerProps) {
+  const [sourceFilter, setSourceFilter] = useState<CatalogSourceFilter>('both');
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('all');
   const [side, setSide] = useState('all');
@@ -82,7 +117,8 @@ export function ModrinthModPicker({
   const [addingProject, setAddingProject] = useState<string | null>(null);
   const [selectingAllCatalog, setSelectingAllCatalog] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const PAGE_SIZE = 60;
+  const [sourceNotice, setSourceNotice] = useState<string | null>(null);
+  const PAGE_SIZE = 30;
 
   // Mod Details Modal state
   const [detailTarget, setDetailTarget] = useState<ModrinthProjectHit | null>(null);
@@ -102,15 +138,80 @@ export function ModrinthModPicker({
         setOffset(0);
       }
       setError(null);
+      setSourceNotice(null);
       try {
         const q = (overrideQuery ?? query).trim();
-        const hits = await searchModrinthMods(q, minecraftVersion, loader, {
-          category,
-          side,
-          sort: q ? (sort === 'downloads' ? 'relevance' : sort) : sort,
-          offset: nextOffset,
-          limit: PAGE_SIZE,
-        });
+        const effectiveSort = q ? (sort === 'downloads' ? 'relevance' : sort) : sort;
+        const hits: ModrinthProjectHit[] = [];
+        const notes: string[] = [];
+
+        if (sourceFilter === 'modrinth') {
+          const mr = await searchModrinthMods(q, minecraftVersion, loader, {
+            category,
+            side,
+            sort: effectiveSort,
+            offset: nextOffset,
+            limit: PAGE_SIZE,
+          });
+          hits.push(...mr.map(h => ({ ...h, source: 'modrinth' as ModSource })));
+        } else if (sourceFilter === 'curseforge') {
+          const cf = await searchCurseForgeMods(q, minecraftVersion, loader, {
+            category,
+            sort: effectiveSort,
+            offset: nextOffset,
+            limit: PAGE_SIZE,
+          });
+          hits.push(...cf.map(h => ({ ...h, source: 'curseforge' as ModSource })));
+        } else {
+          const [mrRes, cfRes] = await Promise.allSettled([
+            searchModrinthMods(q, minecraftVersion, loader, {
+              category,
+              side,
+              sort: effectiveSort,
+              offset: nextOffset,
+              limit: PAGE_SIZE,
+            }),
+            searchCurseForgeMods(q, minecraftVersion, loader, {
+              category,
+              sort: effectiveSort,
+              offset: nextOffset,
+              limit: PAGE_SIZE,
+            }),
+          ]);
+          const mrHits =
+            mrRes.status === 'fulfilled'
+              ? mrRes.value.map(h => ({ ...h, source: 'modrinth' as ModSource }))
+              : [];
+          const cfHits =
+            cfRes.status === 'fulfilled'
+              ? cfRes.value.map(h => ({ ...h, source: 'curseforge' as ModSource }))
+              : [];
+          if (mrRes.status === 'rejected') {
+            notes.push(`Modrinth unavailable: ${String(mrRes.reason)}`);
+          }
+          if (cfRes.status === 'rejected') {
+            notes.push(`CurseForge unavailable: ${String(cfRes.reason)}`);
+          }
+          if (mrRes.status === 'rejected' && cfRes.status === 'rejected') {
+            throw new Error(notes.join(' | '));
+          }
+          // Interleave / sort combined hits cleanly
+          const combined = [...mrHits, ...cfHits];
+          if (effectiveSort === 'downloads') {
+            combined.sort((a, b) => b.downloads - a.downloads);
+          } else {
+            // Interleave so users see both Modrinth & CurseForge right away
+            const maxLen = Math.max(mrHits.length, cfHits.length);
+            combined.length = 0;
+            for (let i = 0; i < maxLen; i++) {
+              if (mrHits[i]) combined.push(mrHits[i]);
+              if (cfHits[i]) combined.push(cfHits[i]);
+            }
+          }
+          hits.push(...combined);
+          if (notes.length > 0) setSourceNotice(notes.join(' · '));
+        }
+
         if (append) {
           setResults(prev => {
             const seen = new Set(prev.map(p => p.projectId));
@@ -120,9 +221,9 @@ export function ModrinthModPicker({
           setResults(hits);
         }
         setOffset(nextOffset + PAGE_SIZE);
-        setHasMore(hits.length >= 12);
+        setHasMore(hits.length >= 10);
       } catch (cause) {
-        setError(`Modrinth catalog error: ${String(cause)}`);
+        setError(`Catalog error: ${String(cause)}`);
         if (!append) setResults([]);
       } finally {
         if (append) {
@@ -132,13 +233,13 @@ export function ModrinthModPicker({
         }
       }
     },
-    [category, loader, minecraftVersion, query, side, sort],
+    [category, loader, minecraftVersion, query, side, sort, sourceFilter],
   );
 
-  // Auto-browse Modrinth catalog when version, loader, category, side, or sort changes
+  // Auto-browse catalog when source, version, loader, category, side, or sort changes
   useEffect(() => {
     void runSearch(undefined, 0, false);
-  }, [minecraftVersion, loader, category, side, sort]);
+  }, [sourceFilter, minecraftVersion, loader, category, side, sort]);
 
   const allCatalogSelected =
     results.length > 0 &&
@@ -244,6 +345,7 @@ export function ModrinthModPicker({
       clientSide: (details.clientSide as ModrinthModSelection['clientSide']) || 'optional',
       serverSide: (details.serverSide as ModrinthModSelection['serverSide']) || 'optional',
       loader: loader as ServerType,
+      source: inferModSource({ source: details.source, projectId: details.projectId, url: file.url }),
     });
   };
 
@@ -258,19 +360,58 @@ export function ModrinthModPicker({
 
   return (
     <div className="space-y-4">
-      {/* Modrinth Browser Header & Filters */}
+      {/* Dual-Source Catalog Browser Header & Source Switcher */}
       <div className="glass rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-text-primary flex items-center gap-2">
               <Layers className="h-4 w-4" />
-              Modrinth Catalog Browser
+              Mod Catalog Browser (Modrinth &amp; CurseForge)
             </h3>
             <p className="mt-0.5 text-xs text-text-muted">
-              Showing compatible {loader} mods for Minecraft {minecraftVersion}. Click a card for screenshots &amp; dependencies, or use Select to queue.
+              Showing compatible {loader} mods for Minecraft {minecraftVersion}. Choose a source below, click a card for screenshots &amp; dependencies, or use Select to queue.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented Source Selector */}
+            <div
+              role="tablist"
+              aria-label="Mod catalog source"
+              className="inline-flex items-center rounded-xl border border-border-primary bg-bg-tertiary/60 p-0.5"
+            >
+              {(
+                [
+                  { id: 'both', label: 'Both' },
+                  { id: 'modrinth', label: 'Modrinth' },
+                  { id: 'curseforge', label: 'CurseForge' },
+                ] as const
+              ).map(opt => {
+                const active = sourceFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSourceFilter(opt.id)}
+                    className={cn(
+                      'relative rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap',
+                      active ? 'text-text-inverse font-semibold' : 'text-text-muted hover:text-text-primary',
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="mod-source-pill"
+                        transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                        className="absolute inset-0 rounded-lg bg-accent-primary shadow-[var(--shadow-accent-glow)]"
+                      />
+                    )}
+                    <span className="relative z-10">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             {results.length > 0 && (
               <Button
                 type="button"
@@ -304,8 +445,14 @@ export function ModrinthModPicker({
         {/* Search & Filter Row */}
         <div className="flex flex-wrap items-center gap-2.5">
           <Input
-            aria-label="Search Modrinth mods"
-            placeholder="Search Modrinth catalog (leave empty for top mods)…"
+            aria-label="Search mods"
+            placeholder={
+              sourceFilter === 'curseforge'
+                ? 'Search CurseForge catalog (leave empty for top mods)…'
+                : sourceFilter === 'modrinth'
+                  ? 'Search Modrinth catalog (leave empty for top mods)…'
+                  : 'Search Modrinth & CurseForge (leave empty for top mods)…'
+            }
             value={query}
             onChange={event => setQuery(event.target.value)}
             onKeyDown={event => {
@@ -371,13 +518,18 @@ export function ModrinthModPicker({
             {error}
           </p>
         )}
+        {sourceNotice && !error && (
+          <p className="rounded-lg border border-semantic-warning/30 bg-semantic-warning/10 px-3 py-1.5 font-mono text-[11px] text-semantic-warning">
+            {sourceNotice}
+          </p>
+        )}
 
         {/* Catalog Grid (2 per row on desktop) */}
         <div className="max-h-[430px] overflow-y-auto pr-1 scrollbar-thin">
           {loading && results.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-xs font-mono text-text-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
-              Loading Modrinth catalog…
+              Loading {sourceFilter === 'both' ? 'Modrinth & CurseForge' : sourceFilter === 'curseforge' ? 'CurseForge' : 'Modrinth'} catalog…
             </div>
           ) : results.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border-primary py-10 text-center text-sm text-text-muted">
@@ -414,10 +566,16 @@ export function ModrinthModPicker({
                           className="h-11 w-11 flex-shrink-0 rounded-xl border border-border-primary object-cover"
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <h4 className="truncate text-sm font-semibold text-text-primary">
                               {project.title}
                             </h4>
+                            <ModSourceBadge
+                              source={inferModSource({
+                                source: project.source,
+                                projectId: project.projectId,
+                              })}
+                            />
                             {isSelected && (
                               <Badge variant="primary" size="sm" className="text-[9px] px-1.5">
                                 ADDED
@@ -508,7 +666,8 @@ export function ModrinthModPicker({
         {loadingDetails ? (
           <div className="flex items-center justify-center py-16 gap-2 font-mono text-xs text-text-muted">
             <Loader2 className="h-5 w-5 animate-spin" />
-            Fetching screenshots, versions &amp; dependencies from Modrinth…
+            Fetching screenshots, versions &amp; dependencies from{' '}
+            {detailTarget?.projectId.startsWith('cf:') ? 'CurseForge' : 'Modrinth'}…
           </div>
         ) : detailError ? (
           <p className="rounded-xl border border-semantic-error/30 bg-semantic-error/10 p-4 text-sm text-semantic-error">
@@ -529,6 +688,12 @@ export function ModrinthModPicker({
                     {details.description}
                   </p>
                   <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px] text-text-muted">
+                    <ModSourceBadge
+                      source={inferModSource({
+                        source: details.source,
+                        projectId: details.projectId,
+                      })}
+                    />
                     <Badge variant="neutral" size="sm">
                       {details.downloads.toLocaleString()} downloads
                     </Badge>
@@ -548,11 +713,19 @@ export function ModrinthModPicker({
                 variant="ghost"
                 size="sm"
                 rightIcon={<ExternalLink className="h-3.5 w-3.5" />}
-                onClick={() =>
-                  void openExternalUrl(`https://modrinth.com/mod/${details.slug || details.projectId}`)
-                }
+                onClick={() => {
+                  const isCf = details.source === 'curseforge' || details.projectId.startsWith('cf:');
+                  const url =
+                    details.websiteUrl ||
+                    (isCf
+                      ? `https://www.curseforge.com/minecraft/mc-mods/${details.slug}`
+                      : `https://modrinth.com/mod/${details.slug || details.projectId}`);
+                  void openExternalUrl(url);
+                }}
               >
-                Modrinth
+                {details.source === 'curseforge' || details.projectId.startsWith('cf:')
+                  ? 'CurseForge'
+                  : 'Modrinth'}
               </Button>
             </div>
 

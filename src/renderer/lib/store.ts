@@ -575,9 +575,12 @@ export const useJavaStore = create<JavaState>()(
       setError: (error) => set({ error }),
       setAutoDetect: (autoDetect) => set({ autoDetect }),
       addInstallation: (java) =>
-        set(state => ({
-          installations: [...state.installations.filter(j => j.path !== java.path), java],
-        })),
+        set(state => {
+          const rest = state.installations
+            .filter(j => j.path.toLowerCase() !== java.path.toLowerCase())
+            .map(j => (java.isDefault ? { ...j, isDefault: false } : j));
+          return { installations: [...rest, java] };
+        }),
       removeInstallation: (path) =>
         set(state => ({
           installations: state.installations.filter(j => j.path !== path),

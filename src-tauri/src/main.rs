@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod curseforge;
 mod discord_rpc;
 mod github_social;
 mod server_extras;
@@ -21,7 +22,6 @@ use github_social::{
     check_server_acl, ensure_cloud_allowed, AclUpdateResult, FriendRecord, ServerAclPermissions,
     SharedServerRecord, StorageRepoInitResult, UserSocialProfile,
 };
-use notify::{Watcher, RecursiveMode, EventKind};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, System};
@@ -524,6 +524,10 @@ pub struct ModrinthProjectHit {
     pub server_side: String,
     pub versions: Vec<String>,
     pub categories: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub website_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -589,6 +593,8 @@ pub struct ModrinthDownloadFile {
     pub client_side: String,
     pub server_side: String,
     pub loader: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -633,6 +639,8 @@ pub struct ModpackModRecord {
     pub server_side: String,
     #[serde(default)]
     pub loader: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -730,6 +738,65 @@ pub struct VersionInfo {
     pub compliance_level: Option<u32>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAutopilotConfig {
+    #[serde(default)]
+    pub auto_restart_on_crash: bool,
+    #[serde(default = "default_max_crash_restarts")]
+    pub max_crash_restarts: u32,
+    #[serde(default)]
+    pub scheduled_restart_hours: u32,
+    #[serde(default = "default_true_flag")]
+    pub backup_before_restart: bool,
+    #[serde(default = "default_true_flag")]
+    pub warn_players_before_restart: bool,
+}
+
+fn default_max_crash_restarts() -> u32 {
+    3
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl Default for ServerAutopilotConfig {
+    fn default() -> Self {
+        Self {
+            auto_restart_on_crash: false,
+            max_crash_restarts: 3,
+            scheduled_restart_hours: 0,
+            backup_before_restart: true,
+            warn_players_before_restart: true,
+        }
+    }
+}
+
+fn autopilot_store_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("ShulkerSync").join("autopilot.json"))
+}
+
+fn load_autopilot_map() -> HashMap<String, ServerAutopilotConfig> {
+    let Some(path) = autopilot_store_path() else {
+        return HashMap::new();
+    };
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_autopilot_map(map: &HashMap<String, ServerAutopilotConfig>) -> Result<(), String> {
+    let path = autopilot_store_path()
+        .ok_or_else(|| "Could not locate app data directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())
+}
+
 // ==================== State ====================
 
 #[derive(Clone)]
@@ -741,6 +808,9 @@ pub struct AppState {
     pub sync_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     pub file_watchers: Arc<Mutex<HashMap<String, notify::RecommendedWatcher>>>,
     pub metrics_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub autopilot_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    pub autopilot_configs: Arc<Mutex<HashMap<String, ServerAutopilotConfig>>>,
+    pub crash_restart_history: Arc<Mutex<HashMap<String, Vec<i64>>>>,
     pub guest_mode: Arc<Mutex<bool>>,
     pub server_acls: Arc<Mutex<HashMap<String, ServerAclPermissions>>>,
     pub discord_rpc: DiscordRpcManager,
@@ -748,6 +818,7 @@ pub struct AppState {
     pub recent_output: Arc<Mutex<HashMap<String, Vec<String>>>>,
     pub live_players: Arc<Mutex<HashMap<String, HashMap<String, server_extras::LivePlayerRuntime>>>>,
     pub github_token: Arc<Mutex<Option<String>>>,
+    pub curseforge_api_key: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for AppState {
@@ -760,6 +831,9 @@ impl Default for AppState {
             sync_handles: Arc::new(Mutex::new(HashMap::new())),
             file_watchers: Arc::new(Mutex::new(HashMap::new())),
             metrics_handles: Arc::new(Mutex::new(HashMap::new())),
+            autopilot_handles: Arc::new(Mutex::new(HashMap::new())),
+            autopilot_configs: Arc::new(Mutex::new(load_autopilot_map())),
+            crash_restart_history: Arc::new(Mutex::new(HashMap::new())),
             guest_mode: Arc::new(Mutex::new(false)),
             server_acls: Arc::new(Mutex::new(HashMap::new())),
             discord_rpc: DiscordRpcManager::default(),
@@ -767,6 +841,7 @@ impl Default for AppState {
             recent_output: Arc::new(Mutex::new(HashMap::new())),
             live_players: Arc::new(Mutex::new(HashMap::new())),
             github_token: Arc::new(Mutex::new(None)),
+            curseforge_api_key: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1507,6 +1582,7 @@ impl ServerManager {
             GitSync::start_auto_sync(app.clone(), state.clone(), server_id.clone(), config.git_sync_interval_secs.max(300)).await;
         }
         Self::start_metrics_collector(app.clone(), state.clone(), server_id.clone()).await;
+        Self::start_autopilot_scheduler(app.clone(), state.inner().clone(), server_id.clone());
 
         Ok(())
     }
@@ -1520,6 +1596,12 @@ impl ServerManager {
 
         {
             let mut handles = state.sync_handles.lock().unwrap();
+            if let Some(handle) = handles.remove(&server_id) {
+                handle.abort();
+            }
+        }
+        {
+            let mut handles = state.autopilot_handles.lock().unwrap();
             if let Some(handle) = handles.remove(&server_id) {
                 handle.abort();
             }
@@ -1784,6 +1866,9 @@ impl ServerManager {
                         if let Some(handle) = state.sync_handles.lock().unwrap().remove(&server_id) {
                             handle.abort();
                         }
+                        if let Some(handle) = state.autopilot_handles.lock().unwrap().remove(&server_id) {
+                            handle.abort();
+                        }
                         state.file_watchers.lock().unwrap().remove(&server_id);
 
                         // Allow stdout/stderr reader tasks a brief window to flush final crash lines
@@ -1878,7 +1963,7 @@ impl ServerManager {
                         // Also auto-sync on clean in-game `/stop` shutdown
                         let is_guest = *state.guest_mode.lock().unwrap();
                         if !is_crash && !is_guest {
-                            if let Some(cfg_sync) = cfg {
+                            if let Some(cfg_sync) = cfg.clone() {
                                 let has_repo = cfg_sync
                                     .git_repo_url
                                     .as_deref()
@@ -1899,6 +1984,72 @@ impl ServerManager {
                                             );
                                         });
                                     });
+                                }
+                            }
+                        }
+
+                        // Autopilot Crash Watchdog: auto-restart if enabled and within 10-minute retry budget
+                        if is_crash {
+                            let ap_cfg = state
+                                .autopilot_configs
+                                .lock()
+                                .unwrap()
+                                .get(&server_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            if ap_cfg.auto_restart_on_crash && ap_cfg.max_crash_restarts > 0 {
+                                let now = now_unix() as i64;
+                                let window_start = now - 600;
+                                let attempt_opt = {
+                                    let mut hist = state.crash_restart_history.lock().unwrap();
+                                    let list = hist.entry(server_id.clone()).or_default();
+                                    list.retain(|ts| *ts >= window_start);
+                                    if (list.len() as u32) < ap_cfg.max_crash_restarts {
+                                        list.push(now);
+                                        Some(list.len() as u32)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(attempt) = attempt_opt {
+                                    Self::emit_log(
+                                        &app,
+                                        &server_id,
+                                        LogLevel::Warn,
+                                        &format!(
+                                            "[Autopilot] Server crashed — auto-restarting in 5s (attempt {}/{})…",
+                                            attempt, ap_cfg.max_crash_restarts
+                                        ),
+                                    );
+                                    let app_ap = app.clone();
+                                    let sid_ap = server_id.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_secs(5)).await;
+                                        let st = app_ap.state::<AppState>();
+                                        let still_stopped = !st.processes.lock().await.contains_key(&sid_ap);
+                                        if still_stopped {
+                                            if let Err(err) =
+                                                ServerManager::start_server(app_ap.clone(), st, sid_ap.clone()).await
+                                            {
+                                                ServerManager::emit_log(
+                                                    &app_ap,
+                                                    &sid_ap,
+                                                    LogLevel::Error,
+                                                    &format!("[Autopilot] Auto-restart failed: {}", err),
+                                                );
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    Self::emit_log(
+                                        &app,
+                                        &server_id,
+                                        LogLevel::Error,
+                                        &format!(
+                                            "[Autopilot] Reached max crash auto-restarts ({} in 10m). Stopping watchdog.",
+                                            ap_cfg.max_crash_restarts
+                                        ),
+                                    );
                                 }
                             }
                         }
@@ -1932,73 +2083,104 @@ impl ServerManager {
         }
     }
 
-    async fn start_file_watcher(
-        app: AppHandle,
-        state: State<'_, AppState>,
-        server_id: String,
-    ) -> Result<()> {
-        let config = {
-            let servers = state.servers.lock().unwrap();
-            servers.get(&server_id).cloned()
-        };
-
-        let Some(config) = config else { return Ok(()) };
-        if config.git_repo_url.is_none() { return Ok(()); }
-
-        let server_dir = PathBuf::from(&config.server_dir);
-        if !server_dir.exists() { return Ok(()); }
-
-        // Use config interval for debounce, minimum 5 seconds
-        let debounce_secs = config.git_sync_interval_secs.max(5);
-
-        let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
-        
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = tx.send(event);
-        })?;
-        watcher.watch(&server_dir, RecursiveMode::Recursive)?;
-
-        {
-            let mut watchers = state.file_watchers.lock().unwrap();
-            watchers.insert(server_id.clone(), watcher);
-        }
-
-        let app_clone = app.clone();
-        let state_clone = state.inner().clone();
-        let server_id_clone = server_id.clone();
-
-        tokio::spawn(async move {
-            let mut debounce_timer = tokio::time::interval(Duration::from_secs(debounce_secs));
-            let mut pending_changes = false;
-
-            loop {
-                tokio::select! {
-                    _ = debounce_timer.tick() => {
-                        if pending_changes {
-                            pending_changes = false;
-                            let _ = GitSync::auto_sync(&app_clone, &state_clone, &server_id_clone).await;
-                        }
-                    }
-                    Some(event) = rx.recv() => {
-                        match event {
-                            Ok(event) if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)) => {
-                                pending_changes = true;
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                Self::emit_log(
-                                    &app_clone,
-                                    &server_id_clone,
-                                    LogLevel::Error,
-                                    &format!("Directory watcher failed: {}", error),
-                                );
-                            }
-                        }
-                    }
-                }
+    fn start_autopilot_scheduler(app: AppHandle, state: AppState, server_id: String) {
+        let ap_cfg = state
+            .autopilot_configs
+            .lock()
+            .unwrap()
+            .get(&server_id)
+            .cloned()
+            .unwrap_or_default();
+        if ap_cfg.scheduled_restart_hours == 0 {
+            if let Some(old) = state.autopilot_handles.lock().unwrap().remove(&server_id) {
+                old.abort();
             }
+            return;
+        }
+        let total_secs = (ap_cfg.scheduled_restart_hours as u64) * 3600;
+        let app_clone = app.clone();
+        let sid = server_id.clone();
+        let handle = tokio::spawn(async move {
+            let warn = ap_cfg.warn_players_before_restart;
+            if warn && total_secs > 300 {
+                tokio::time::sleep(Duration::from_secs(total_secs - 300)).await;
+                let st = app_clone.state::<AppState>();
+                let _ = ServerManager::send_command(
+                    st,
+                    sid.clone(),
+                    "say [ShulkerSync] Scheduled restart in 5 minutes.".to_string(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(240)).await;
+                let st = app_clone.state::<AppState>();
+                let _ = ServerManager::send_command(
+                    st,
+                    sid.clone(),
+                    "say [ShulkerSync] Scheduled restart in 60 seconds!".to_string(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                let st = app_clone.state::<AppState>();
+                let _ = ServerManager::send_command(
+                    st,
+                    sid.clone(),
+                    "say [ShulkerSync] Restarting in 10 seconds — saving world...".to_string(),
+                )
+                .await;
+                let _ = ServerManager::send_command(
+                    app_clone.state::<AppState>(),
+                    sid.clone(),
+                    "save-all".to_string(),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(total_secs)).await;
+            }
+
+            let st = app_clone.state::<AppState>();
+            let is_running = st.processes.lock().await.contains_key(&sid);
+            if !is_running {
+                return;
+            }
+            ServerManager::emit_log(
+                &app_clone,
+                &sid,
+                LogLevel::Info,
+                "[Autopilot] Running scheduled graceful restart…",
+            );
+            let _ = ServerManager::stop_server(app_clone.clone(), st, sid.clone()).await;
+            if ap_cfg.backup_before_restart {
+                let bkp = BackupInfo {
+                    id: format!("bkp_{}", Uuid::new_v4().simple()),
+                    server_id: sid.clone(),
+                    name: format!("Autopilot Pre-Restart {}", Local::now().format("%Y-%m-%d %H:%M")),
+                    r#type: "world_only".to_string(),
+                    status: "pending".to_string(),
+                    path: String::new(),
+                    size: 0,
+                    worlds: vec![],
+                    started_at: Local::now(),
+                    completed_at: None,
+                    error: None,
+                    metadata: HashMap::new(),
+                };
+                let _ = BackupManager::create_backup(
+                    app_clone.clone(),
+                    app_clone.state::<AppState>(),
+                    sid.clone(),
+                    bkp,
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = ServerManager::start_server(app_clone.clone(), app_clone.state::<AppState>(), sid).await;
         });
-        Ok(())
+
+        let mut handles = state.autopilot_handles.lock().unwrap();
+        if let Some(old) = handles.insert(server_id, handle) {
+            old.abort();
+        }
     }
 
     async fn start_metrics_collector(
@@ -2570,43 +2752,380 @@ pub enum SyncDirection {
 pub struct BackupManager;
 
 impl BackupManager {
+    fn backups_dir(server_dir: &Path) -> PathBuf {
+        server_dir.join(".shulkersync-backups")
+    }
+
+    fn sanitize_backup_slug(raw: &str) -> String {
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+            .collect();
+        cleaned.trim_matches('-').chars().take(48).collect()
+    }
+
+    fn collect_backup_files(
+        server_dir: &Path,
+        backup_type: &str,
+    ) -> Vec<(PathBuf, String)> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            skip_names: &[&str],
+            out: &mut Vec<(PathBuf, String)>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_lowercase();
+                if skip_names.iter().any(|s| lower == *s) {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(root, &path, skip_names, out);
+                } else if path.is_file() {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let zip_name = rel.to_string_lossy().replace('\\', "/");
+                        out.push((path, zip_name));
+                    }
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        let skip = [
+            ".git",
+            ".shulkersync-backups",
+            "logs",
+            "cache",
+            "libraries",
+            "versions",
+            "bundler",
+            "session.lock",
+            ".shulkersync.pid",
+            "server.pid",
+        ];
+
+        match backup_type {
+            "world_only" => {
+                if let Ok(entries) = std::fs::read_dir(server_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_lowercase();
+                        if path.is_dir() && (name.starts_with("world") || path.join("level.dat").is_file()) {
+                            walk(server_dir, &path, &skip, &mut files);
+                        }
+                    }
+                }
+            }
+            "config_only" => {
+                if let Ok(entries) = std::fs::read_dir(server_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_lowercase();
+                        if path.is_file()
+                            && (name.ends_with(".properties")
+                                || name.ends_with(".json")
+                                || name.ends_with(".toml")
+                                || name.ends_with(".yml")
+                                || name.ends_with(".yaml"))
+                        {
+                            if let Ok(rel) = path.strip_prefix(server_dir) {
+                                let zip_name = rel.to_string_lossy().replace('\\', "/");
+                                files.push((path, zip_name));
+                            }
+                        } else if path.is_dir() && name == "config" {
+                            walk(server_dir, &path, &skip, &mut files);
+                        }
+                    }
+                }
+            }
+            _ => {
+                walk(server_dir, server_dir, &skip, &mut files);
+            }
+        }
+        files
+    }
+
     pub async fn create_backup(
         app: AppHandle,
-        _state: State<'_, AppState>,
+        state: State<'_, AppState>,
         server_id: String,
-        backup: BackupInfo,
-    ) -> Result<()> {
+        mut backup: BackupInfo,
+    ) -> Result<BackupInfo> {
+        let server_dir = {
+            let servers = state.servers.lock().unwrap();
+            servers
+                .get(&server_id)
+                .map(|c| PathBuf::from(&c.server_dir))
+                .ok_or_else(|| anyhow::anyhow!("Server not found: {}", server_id))?
+        };
+        if !server_dir.is_dir() {
+            return Err(anyhow::anyhow!("Server directory does not exist: {}", server_dir.display()));
+        }
+
         let _ = app.emit("backup-progress", serde_json::json!({
             "server_id": server_id,
             "backup_id": backup.id,
-            "progress": 0,
+            "progress": 5,
             "status": "running",
-            "message": "Starting backup..."
+            "message": "Collecting server files…"
+        }));
+
+        let backup_id = if backup.id.trim().is_empty() {
+            format!("bkp_{}", Uuid::new_v4().simple())
+        } else {
+            backup.id.clone()
+        };
+        let btype = if matches!(
+            backup.r#type.as_str(),
+            "full" | "incremental" | "world_only" | "config_only"
+        ) {
+            backup.r#type.clone()
+        } else {
+            "full".to_string()
+        };
+        let slug = Self::sanitize_backup_slug(&backup.name);
+        let slug_part = if slug.is_empty() { "snapshot".to_string() } else { slug };
+        let stamp = Local::now().format("%Y%m%d-%H%M%S");
+        let zip_name = format!("{}-{}-{}.zip", stamp, btype, slug_part);
+        let bkp_dir = Self::backups_dir(&server_dir);
+        let zip_path = bkp_dir.join(&zip_name);
+        let meta_path = bkp_dir.join(format!("{}.meta.json", zip_name));
+
+        let started_at = Local::now();
+        let server_dir_clone = server_dir.clone();
+        let zip_path_clone = zip_path.clone();
+        let btype_clone = btype.clone();
+        let app_clone = app.clone();
+        let sid_clone = server_id.clone();
+        let bid_clone = backup_id.clone();
+
+        let (file_size, world_names) = tokio::task::spawn_blocking(move || -> Result<(u64, Vec<String>)> {
+            std::fs::create_dir_all(&bkp_dir)?;
+            let files = Self::collect_backup_files(&server_dir_clone, &btype_clone);
+            if files.is_empty() {
+                return Err(anyhow::anyhow!("No files found to back up for type '{}'", btype_clone));
+            }
+            let total = files.len().max(1);
+            let out_file = std::fs::File::create(&zip_path_clone)?;
+            let mut zip = zip::ZipWriter::new(out_file);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let mut worlds_set = std::collections::BTreeSet::new();
+
+            for (idx, (abs_path, rel_name)) in files.iter().enumerate() {
+                if let Some(first) = rel_name.split('/').next() {
+                    if first.to_lowercase().starts_with("world") {
+                        worlds_set.insert(first.to_string());
+                    }
+                }
+                if let Ok(mut src) = std::fs::File::open(abs_path) {
+                    if zip.start_file(rel_name, opts).is_ok() {
+                        let _ = std::io::copy(&mut src, &mut zip);
+                    }
+                }
+                if idx % 25 == 0 || idx + 1 == total {
+                    let pct = (10 + ((idx + 1) * 85) / total).min(95);
+                    let _ = app_clone.emit("backup-progress", serde_json::json!({
+                        "server_id": sid_clone,
+                        "backup_id": bid_clone,
+                        "progress": pct,
+                        "status": "running",
+                        "message": format!("Archiving {}/{} files…", idx + 1, total)
+                    }));
+                }
+            }
+            zip.finish()?;
+            let _ = zip_path_clone.metadata().map(|m| m.len()).unwrap_or(0);
+            let size = std::fs::metadata(&zip_path_clone)?.len();
+            Ok((size, worlds_set.into_iter().collect()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Backup task panicked: {}", e))??;
+
+        let completed_at = Local::now();
+        backup.id = backup_id.clone();
+        backup.server_id = server_id.clone();
+        backup.r#type = btype;
+        backup.status = "completed".to_string();
+        backup.path = zip_path.to_string_lossy().into_owned();
+        backup.size = file_size;
+        backup.worlds = world_names;
+        backup.started_at = started_at;
+        backup.completed_at = Some(completed_at);
+        backup.error = None;
+
+        if let Ok(meta_bytes) = serde_json::to_vec_pretty(&backup) {
+            let _ = std::fs::write(&meta_path, meta_bytes);
+        }
+
+        let _ = app.emit("backup-progress", serde_json::json!({
+            "server_id": server_id,
+            "backup_id": backup_id,
+            "progress": 100,
+            "status": "completed",
+            "message": "Backup completed!"
+        }));
+
+        Ok(backup)
+    }
+
+    pub async fn restore_backup(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        server_id: String,
+        backup_id: String,
+    ) -> Result<()> {
+        if state.processes.lock().await.contains_key(&server_id) {
+            return Err(anyhow::anyhow!(
+                "Stop the server before restoring a backup to prevent world corruption."
+            ));
+        }
+        let server_dir = {
+            let servers = state.servers.lock().unwrap();
+            servers
+                .get(&server_id)
+                .map(|c| PathBuf::from(&c.server_dir))
+                .ok_or_else(|| anyhow::anyhow!("Server not found: {}", server_id))?
+        };
+        let backups = Self::list_backups(state, server_id.clone()).await?;
+        let target = backups
+            .into_iter()
+            .find(|b| b.id == backup_id)
+            .ok_or_else(|| anyhow::anyhow!("Backup not found: {}", backup_id))?;
+        let zip_path = PathBuf::from(&target.path);
+        if !zip_path.is_file() {
+            return Err(anyhow::anyhow!("Backup archive is missing on disk: {}", zip_path.display()));
+        }
+
+        let _ = app.emit("backup-progress", serde_json::json!({
+            "server_id": server_id,
+            "backup_id": backup_id,
+            "progress": 10,
+            "status": "running",
+            "message": "Restoring backup archive…"
+        }));
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let file = std::fs::File::open(&zip_path)?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i)?;
+                let Some(rel_path) = entry.enclosed_name().map(Path::to_path_buf) else {
+                    continue; // Zip-slip protection
+                };
+                let dest = server_dir.join(rel_path);
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&dest)?;
+                } else {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let mut out = std::fs::File::create(&dest)?;
+                    std::io::copy(&mut entry, &mut out)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Restore task failed: {}", e))??;
+
+        let _ = app.emit("backup-progress", serde_json::json!({
+            "server_id": server_id,
+            "backup_id": backup_id,
+            "progress": 100,
+            "status": "completed",
+            "message": "Restore complete!"
         }));
         Ok(())
     }
 
-    pub async fn restore_backup(
-        _app: AppHandle,
-        _state: State<'_, AppState>,
-        _server_id: String,
-        _backup_id: String,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     pub async fn list_backups(
-        _state: State<'_, AppState>,
-        _server_id: String,
+        state: State<'_, AppState>,
+        server_id: String,
     ) -> Result<Vec<BackupInfo>> {
-        Ok(vec![])
+        let server_dir = {
+            let servers = state.servers.lock().unwrap();
+            match servers.get(&server_id) {
+                Some(c) => PathBuf::from(&c.server_dir),
+                None => return Ok(vec![]),
+            }
+        };
+        let bkp_dir = Self::backups_dir(&server_dir);
+        if !bkp_dir.is_dir() {
+            return Ok(vec![]);
+        }
+
+        let mut list = Vec::new();
+        for entry in std::fs::read_dir(&bkp_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !file_name.to_lowercase().ends_with(".zip") {
+                continue;
+            }
+            let meta_path = bkp_dir.join(format!("{}.meta.json", file_name));
+            if let Ok(raw) = std::fs::read(&meta_path) {
+                if let Ok(mut info) = serde_json::from_slice::<BackupInfo>(&raw) {
+                    info.path = path.to_string_lossy().into_owned();
+                    info.size = entry.metadata().map(|m| m.len()).unwrap_or(info.size);
+                    list.push(info);
+                    continue;
+                }
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Local>::from)
+                .unwrap_or_else(Local::now);
+            list.push(BackupInfo {
+                id: file_name.clone(),
+                server_id: server_id.clone(),
+                name: file_name.trim_end_matches(".zip").to_string(),
+                r#type: "full".to_string(),
+                status: "completed".to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size,
+                worlds: vec![],
+                started_at: modified,
+                completed_at: Some(modified),
+                error: None,
+                metadata: HashMap::new(),
+            });
+        }
+        list.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        Ok(list)
     }
 
     pub async fn delete_backup(
-        _state: State<'_, AppState>,
-        _server_id: String,
-        _backup_id: String,
+        state: State<'_, AppState>,
+        server_id: String,
+        backup_id: String,
     ) -> Result<()> {
+        let backups = Self::list_backups(state, server_id).await?;
+        let target = backups
+            .into_iter()
+            .find(|b| b.id == backup_id)
+            .ok_or_else(|| anyhow::anyhow!("Backup not found: {}", backup_id))?;
+        let zip_path = PathBuf::from(&target.path);
+        if zip_path.is_file() {
+            std::fs::remove_file(&zip_path)?;
+        }
+        if let Some(name) = zip_path.file_name().and_then(|n| n.to_str()) {
+            if let Some(parent) = zip_path.parent() {
+                let meta_path = parent.join(format!("{}.meta.json", name));
+                let _ = std::fs::remove_file(meta_path);
+            }
+        }
         Ok(())
     }
 }
@@ -2622,7 +3141,12 @@ impl JavaManager {
         let mut seen = std::collections::HashSet::new();
         for path in paths {
             let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-            if !seen.insert(canonical.clone()) {
+            let dedup_key = if cfg!(target_os = "windows") {
+                canonical.to_string_lossy().to_lowercase()
+            } else {
+                canonical.to_string_lossy().into_owned()
+            };
+            if !seen.insert(dedup_key) {
                 continue;
             }
             let mut check_cmd = Command::new(&canonical);
@@ -2645,8 +3169,16 @@ impl JavaManager {
                 version,
                 vendor: Self::detect_vendor(&details),
                 architecture: if cfg!(target_arch = "x86_64") { "x64".to_string() } else { "arm64".to_string() },
-                is_default: installations.is_empty(),
+                is_default: false,
             });
+        }
+        installations.sort_by(|a, b| {
+            let ma = server_extras::parse_java_major(&a.version).unwrap_or(0);
+            let mb = server_extras::parse_java_major(&b.version).unwrap_or(0);
+            mb.cmp(&ma).then_with(|| b.version.cmp(&a.version))
+        });
+        if let Some(first) = installations.first_mut() {
+            first.is_default = true;
         }
         Ok(installations)
     }
@@ -2692,6 +3224,8 @@ impl JavaManager {
                 let local = PathBuf::from(local_app_data);
                 roots.extend([
                     local.join("Programs").join("Eclipse Adoptium"),
+                    local.join("Programs").join("AdoptOpenJDK"),
+                    local.join("Programs").join("Semeru"),
                     local.join("Programs").join("Microsoft"),
                     local.join("Programs").join("Zulu"),
                     local.join("Microsoft").join("WinGet").join("Packages"),
@@ -3660,6 +4194,21 @@ pub(crate) fn find_modpack_by_id(base_dir: &Path, id: &str) -> Result<(PathBuf, 
     Err("Modpack was not found".to_string())
 }
 
+fn infer_mod_source(source: &str, project_id: &str, url: &str) -> String {
+    if !source.trim().is_empty() {
+        return source.trim().to_lowercase();
+    }
+    if project_id.starts_with("cf:") || url.contains("forgecdn.net") {
+        "curseforge".to_string()
+    } else if url.starts_with("gh-vault://") {
+        "vault".to_string()
+    } else if project_id.starts_with("custom:") || url.is_empty() {
+        "custom".to_string()
+    } else {
+        "modrinth".to_string()
+    }
+}
+
 fn modpack_mod_record(file: &ModrinthDownloadFile) -> ModpackModRecord {
     ModpackModRecord {
         project_id: file.project_id.clone(),
@@ -3672,27 +4221,8 @@ fn modpack_mod_record(file: &ModrinthDownloadFile) -> ModpackModRecord {
         client_side: file.client_side.clone(),
         server_side: file.server_side.clone(),
         loader: file.loader.clone(),
+        source: infer_mod_source(&file.source, &file.project_id, &file.url),
     }
-}
-
-fn modpack_files(record: &ModpackFolderRecord) -> Result<Vec<ModrinthDownloadFile>, String> {
-    record.mods.iter().map(|file| {
-        if file.url.is_empty() {
-            return Err(format!("{} is missing its Modrinth download URL; remove and add it again before syncing", file.title));
-        }
-        Ok(ModrinthDownloadFile {
-            project_id: file.project_id.clone(),
-            title: file.title.clone(),
-            version_id: file.version_id.clone(),
-            version_number: file.version_number.clone(),
-            file_name: file.file_name.clone(),
-            url: file.url.clone(),
-            size: file.size,
-            client_side: if file.client_side.is_empty() { "optional".to_string() } else { file.client_side.clone() },
-            server_side: if file.server_side.is_empty() { "optional".to_string() } else { file.server_side.clone() },
-            loader: if file.loader.is_empty() { record.loader.clone() } else { file.loader.clone() },
-        })
-    }).collect()
 }
 
 pub(crate) fn read_github_token(state: &AppState) -> Result<String, String> {
@@ -4344,6 +4874,8 @@ async fn open_external_url_cmd(url: String) -> Result<(), String> {
         "rust-lang.org",
         "libgit2.org",
         "modrinth.com",
+        "curseforge.com",
+        "www.curseforge.com",
         "adoptium.net",
         "discord.com",
         "t.me",
@@ -4499,10 +5031,11 @@ fn validate_mod_file(file: &ModrinthDownloadFile) -> Result<reqwest::Url, String
 
     let url = reqwest::Url::parse(&file.url)
         .map_err(|error| format!("Invalid download URL for {}: {}", file.title, error))?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("cdn.modrinth.com")
-        || !url.path().starts_with("/data/")
-    {
+    let host = url.host_str().unwrap_or_default();
+    let trusted = (host == "cdn.modrinth.com" && url.path().starts_with("/data/"))
+        || (host == "edge.forgecdn.net" && url.path().starts_with("/files/"))
+        || (host == "mediafilez.forgecdn.net" && url.path().starts_with("/files/"));
+    if url.scheme() != "https" || !trusted {
         return Err(format!("Refusing an untrusted mod download URL for {}", file.title));
     }
     Ok(url)
@@ -4983,7 +5516,7 @@ async fn search_modrinth_mods_cmd(
             let client_side = hit.client_side.unwrap_or_else(|| "optional".to_string());
             let server_side = hit.server_side.unwrap_or_else(|| "optional".to_string());
             Some(ModrinthProjectHit {
-                project_id: hit.project_id,
+                project_id: hit.project_id.clone(),
                 title: hit.title,
                 description: hit.description,
                 author: hit.author,
@@ -4993,6 +5526,8 @@ async fn search_modrinth_mods_cmd(
                 server_side,
                 versions: hit.versions,
                 categories: hit.categories,
+                source: "modrinth".to_string(),
+                website_url: Some(format!("https://modrinth.com/mod/{}", hit.project_id)),
             })
         })
         .collect())
@@ -5216,6 +5751,7 @@ async fn list_modpack_folders_cmd() -> Result<Vec<ModpackFolderRecord>, String> 
                             client_side: info.client_side,
                             server_side: info.server_side,
                             loader: record.loader.clone(),
+                            source: "custom".to_string(),
                         });
                         added_any = true;
                     }
@@ -5471,6 +6007,7 @@ async fn restore_modpack_folders_cmd(
                     client_side: m.client_side.clone(),
                     server_side: m.server_side.clone(),
                     loader: if m.loader.is_empty() { record.loader.clone() } else { m.loader.clone() },
+                    source: infer_mod_source(&m.source, &m.project_id, &m.url),
                 });
             }
         }
@@ -6080,7 +6617,7 @@ async fn create_backup_cmd(
     state: State<'_, AppState>,
     server_id: String,
     backup: BackupInfo,
-) -> Result<(), String> {
+) -> Result<BackupInfo, String> {
     BackupManager::create_backup(app, state, server_id, backup).await.map_err(|e| e.to_string())
 }
 
@@ -6481,15 +7018,368 @@ async fn github_respond_shared_modpack_cmd(
     github_social::respond_shared_modpack(&state, repository_full_name, share_id, decision).await
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct JavaVerificationResult {
+    valid: bool,
+    resolved_path: String,
+    version: String,
+    major: Option<u32>,
+    vendor: String,
+    architecture: String,
+    required_major: Option<u32>,
+    compatible: bool,
+    message: String,
+}
+
+#[tauri::command]
+async fn verify_java_runtime_cmd(
+    state: State<'_, AppState>,
+    server_id: Option<String>,
+    java_path: Option<String>,
+    mc_version: Option<String>,
+) -> Result<JavaVerificationResult, String> {
+    let server_cfg = server_id.as_deref().and_then(|sid| {
+        state.servers.lock().unwrap().get(sid).cloned()
+    });
+    let effective_mc = mc_version
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| server_cfg.as_ref().map(|c| c.version.clone()));
+    let required_major = effective_mc
+        .as_deref()
+        .map(server_extras::required_java_major_for_mc);
+
+    let (resolved_path, selection_note) = if let Some(explicit) = java_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        (explicit.to_string(), format!("Testing explicit binary: {}", explicit))
+    } else if let Some(ref cfg) = server_cfg {
+        server_extras::resolve_java_for_server(cfg).await
+    } else if let Some(ref mc) = effective_mc {
+        let installs = JavaManager::detect_java().await.unwrap_or_default();
+        server_extras::select_best_java(&installs, mc, None, "", true)
+    } else {
+        ("java".to_string(), "Testing system PATH java".to_string())
+    };
+
+    let clean_path = server_extras::strip_windows_verbatim_prefix(&resolved_path);
+    let mut cmd = Command::new(&clean_path);
+    cmd.arg("-version");
+    server_extras::apply_no_window_std(&mut cmd);
+
+    let output = match cmd.output() {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            return Ok(JavaVerificationResult {
+                valid: false,
+                resolved_path: clean_path,
+                version: String::new(),
+                major: None,
+                vendor: "Unknown".to_string(),
+                architecture: if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" }.to_string(),
+                required_major,
+                compatible: false,
+                message: format!(
+                    "Java exited with error ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        Err(err) => {
+            return Ok(JavaVerificationResult {
+                valid: false,
+                resolved_path: clean_path,
+                version: String::new(),
+                major: None,
+                vendor: "Unknown".to_string(),
+                architecture: if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" }.to_string(),
+                required_major,
+                compatible: false,
+                message: format!("Could not execute Java binary: {}", err),
+            });
+        }
+    };
+
+    let details = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let version = JavaManager::parse_java_version(&details).unwrap_or_default();
+    let major = server_extras::parse_java_major(&version);
+    let vendor = JavaManager::detect_vendor(&details);
+    let compatible = match (required_major, major) {
+        (Some(req), Some(found)) => found == req || (req == 21 && found >= 21) || (req == 25 && found >= 25),
+        (Some(_), None) => false,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    let message = match (required_major, major) {
+        (Some(req), Some(found)) if found == req => {
+            format!("Exact match! Java {} ({}) is ideal for MC {} ({})", version, vendor, effective_mc.unwrap_or_default(), selection_note)
+        }
+        (Some(req), Some(found)) if found > req => {
+            format!("Java {} ({}) is newer than recommended Java {} for MC {} — consider installing Java {} for best mod compatibility.", version, vendor, req, effective_mc.unwrap_or_default(), req)
+        }
+        (Some(req), Some(found)) => {
+            format!("Mismatch! Found Java {} ({}), but MC {} requires Java {}.", found, vendor, effective_mc.unwrap_or_default(), req)
+        }
+        _ => format!("Detected Java {} ({})", version, vendor),
+    };
+
+    Ok(JavaVerificationResult {
+        valid: !version.is_empty(),
+        resolved_path: clean_path,
+        version,
+        major,
+        vendor,
+        architecture: if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" }.to_string(),
+        required_major,
+        compatible,
+        message,
+    })
+}
+
+#[tauri::command]
+async fn search_curseforge_mods_cmd(
+    state: State<'_, AppState>,
+    query: String,
+    minecraft_version: String,
+    loader: String,
+    category: Option<String>,
+    sort: Option<String>,
+    offset: Option<u32>,
+    limit: Option<u32>,
+) -> Result<Vec<ModrinthProjectHit>, String> {
+    curseforge::search_curseforge_mods(
+        &state,
+        query,
+        minecraft_version,
+        loader,
+        category,
+        sort,
+        offset,
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn fetch_curseforge_mod_files_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    minecraft_version: String,
+    loader: String,
+) -> Result<Vec<ModrinthProjectVersion>, String> {
+    let cf_id = curseforge::parse_cf_mod_id(&project_id)?;
+    curseforge::fetch_curseforge_mod_files(&state, cf_id, minecraft_version, loader).await
+}
+
+#[tauri::command]
+async fn get_curseforge_mod_details_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    minecraft_version: String,
+    loader: String,
+) -> Result<server_extras::ModrinthProjectDetails, String> {
+    let cf_id = curseforge::parse_cf_mod_id(&project_id)?;
+    curseforge::get_curseforge_mod_details(&state, cf_id, minecraft_version, loader).await
+}
+
+#[tauri::command]
+async fn set_curseforge_api_key_cmd(
+    state: State<'_, AppState>,
+    api_key: Option<String>,
+) -> Result<bool, String> {
+    curseforge::save_curseforge_api_key(&state, api_key)
+}
+
+#[tauri::command]
+async fn get_curseforge_api_key_status_cmd(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(curseforge::read_curseforge_api_key(&state).is_some())
+}
+
+#[tauri::command]
+async fn get_crash_fixes_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<Vec<server_extras::CrashFixAction>, String> {
+    let recent = state
+        .recent_output
+        .lock()
+        .unwrap()
+        .get(&server_id)
+        .cloned()
+        .unwrap_or_default();
+    let (cfg, next_free_port) = {
+        let servers = state.servers.lock().unwrap();
+        let cfg = servers.get(&server_id).cloned();
+        let used: std::collections::HashSet<u16> = servers.values().map(|s| s.port).collect();
+        let mut p = cfg.as_ref().map(|c| c.port).unwrap_or(25565).max(1024);
+        while used.contains(&p) && p < 65535 {
+            p += 1;
+        }
+        (cfg, p)
+    };
+    Ok(server_extras::suggest_crash_fixes(
+        &recent,
+        cfg.as_ref(),
+        next_free_port,
+    ))
+}
+
+#[tauri::command]
+async fn apply_crash_fix_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    kind: String,
+    value: Option<String>,
+) -> Result<String, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "applying a crash fix")?;
+    let cfg = state
+        .servers
+        .lock()
+        .unwrap()
+        .get(&server_id)
+        .cloned()
+        .ok_or_else(|| format!("Server not found: {}", server_id))?;
+
+    match kind.as_str() {
+        "accept_eula" => {
+            server_extras::ensure_eula_accepted(Path::new(&cfg.server_dir))?;
+            Ok("Accepted Minecraft EULA (eula=true).".to_string())
+        }
+        "install_java" => {
+            let ver = value
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| server_extras::required_java_major_for_mc(&cfg.version).to_string());
+            let installed = JavaManager::download_java(app.clone(), ver.clone()).await?;
+            {
+                let mut servers = state.servers.lock().unwrap();
+                if let Some(s) = servers.get_mut(&server_id) {
+                    s.java_version = ver.clone();
+                    s.java_path = Some(installed.clone());
+                    s.java_auto_detect = true;
+                }
+            }
+            let _ = persist_servers(&state).await;
+            let all = state.servers.lock().unwrap().clone();
+            let _ = app.emit("servers-updated", &all);
+            Ok(format!("Installed Java {} and bound it to this server.", ver))
+        }
+        "switch_port" => {
+            let next_port: u16 = value
+                .as_deref()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| "Invalid target port".to_string())?;
+            let updated_cfg = {
+                let mut servers = state.servers.lock().unwrap();
+                let s = servers
+                    .get_mut(&server_id)
+                    .ok_or_else(|| "Server not found".to_string())?;
+                s.port = next_port;
+                s.clone()
+            };
+            write_server_properties(Path::new(&updated_cfg.server_dir), &updated_cfg)?;
+            let _ = persist_servers(&state).await;
+            let all = state.servers.lock().unwrap().clone();
+            let _ = app.emit("servers-updated", &all);
+            Ok(format!("Switched server port to {}.", next_port))
+        }
+        "increase_ram" => {
+            let next_max = value.unwrap_or_else(|| "4G".to_string());
+            {
+                let mut servers = state.servers.lock().unwrap();
+                if let Some(s) = servers.get_mut(&server_id) {
+                    s.memory_max = next_max.clone();
+                }
+            }
+            let _ = persist_servers(&state).await;
+            let all = state.servers.lock().unwrap().clone();
+            let _ = app.emit("servers-updated", &all);
+            Ok(format!("Increased maximum RAM (-Xmx) to {}.", next_max))
+        }
+        "disable_mod" => {
+            let file_name = value.ok_or_else(|| "Missing mod filename".to_string())?;
+            let clean = Path::new(&file_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Invalid mod filename".to_string())?;
+            let src = Path::new(&cfg.server_dir).join("mods").join(clean);
+            if !src.is_file() {
+                return Err(format!("Mod file '{}' not found in server mods folder.", clean));
+            }
+            let dst = Path::new(&cfg.server_dir)
+                .join("mods")
+                .join(format!("{}.disabled", clean));
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("Could not disable {}: {}", clean, e))?;
+            Ok(format!("Disabled '{}' (renamed to .disabled).", clean))
+        }
+        _ => Err(format!("Unsupported crash fix action: {}", kind)),
+    }
+}
+
+#[tauri::command]
+async fn get_server_autopilot_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<ServerAutopilotConfig, String> {
+    Ok(state
+        .autopilot_configs
+        .lock()
+        .unwrap()
+        .get(&server_id)
+        .cloned()
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+async fn save_server_autopilot_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_id: String,
+    config: ServerAutopilotConfig,
+) -> Result<ServerAutopilotConfig, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "configuring Autopilot")?;
+    let snapshot = {
+        let mut map = state.autopilot_configs.lock().unwrap();
+        map.insert(server_id.clone(), config.clone());
+        map.clone()
+    };
+    save_autopilot_map(&snapshot)?;
+    let is_running = state.processes.lock().await.contains_key(&server_id);
+    if is_running {
+        ServerManager::start_autopilot_scheduler(app, state.inner().clone(), server_id);
+    }
+    Ok(config)
+}
+
 #[tauri::command]
 async fn fetch_modrinth_project_icons_cmd(
+    state: State<'_, AppState>,
     project_ids: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
-    let mut unique: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut mr_ids: Vec<String> = Vec::new();
+    let mut cf_ids: Vec<u64> = Vec::new();
+    let mut seen_mr = std::collections::HashSet::new();
+    let mut seen_cf = std::collections::HashSet::new();
+
     for raw in project_ids {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.len() > 64 {
+            continue;
+        }
+        if let Some(cf_str) = trimmed.strip_prefix("cf:") {
+            if let Ok(cf_num) = cf_str.parse::<u64>() {
+                if seen_cf.insert(cf_num) {
+                    cf_ids.push(cf_num);
+                }
+            }
             continue;
         }
         if !trimmed
@@ -6498,40 +7388,43 @@ async fn fetch_modrinth_project_icons_cmd(
         {
             continue;
         }
-        if seen.insert(trimmed.to_string()) {
-            unique.push(trimmed.to_string());
+        if seen_mr.insert(trimmed.to_string()) {
+            mr_ids.push(trimmed.to_string());
         }
     }
-    if unique.is_empty() {
-        return Ok(HashMap::new());
-    }
 
-    let client = modrinth_client()?;
     let mut icons: HashMap<String, String> = HashMap::new();
-
-    for chunk in unique.chunks(100) {
-        let ids_json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
-        let response = match client
-            .get("https://api.modrinth.com/v2/projects")
-            .query(&[("ids", ids_json)])
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp,
-            _ => continue,
-        };
-        if let Ok(items) = response.json::<Vec<serde_json::Value>>().await {
-            for item in items {
-                if let (Some(id), Some(icon_url)) = (
-                    item.get("id").and_then(|v| v.as_str()),
-                    item.get("icon_url").and_then(|v| v.as_str()),
-                ) {
-                    if !icon_url.is_empty() {
-                        icons.insert(id.to_string(), icon_url.to_string());
+    if !mr_ids.is_empty() {
+        let client = modrinth_client()?;
+        for chunk in mr_ids.chunks(100) {
+            let ids_json = serde_json::to_string(chunk).map_err(|e| e.to_string())?;
+            let response = match client
+                .get("https://api.modrinth.com/v2/projects")
+                .query(&[("ids", ids_json)])
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp,
+                _ => continue,
+            };
+            if let Ok(items) = response.json::<Vec<serde_json::Value>>().await {
+                for item in items {
+                    if let (Some(id), Some(icon_url)) = (
+                        item.get("id").and_then(|v| v.as_str()),
+                        item.get("icon_url").and_then(|v| v.as_str()),
+                    ) {
+                        if !icon_url.is_empty() {
+                            icons.insert(id.to_string(), icon_url.to_string());
+                        }
                     }
                 }
             }
         }
+    }
+
+    if !cf_ids.is_empty() {
+        let cf_icons = curseforge::fetch_curseforge_icons(&state, &cf_ids).await;
+        icons.extend(cf_icons);
     }
 
     Ok(icons)
@@ -6942,6 +7835,16 @@ pub fn run() {
             fetch_core_versions_cmd,
             search_modrinth_mods_cmd,
             fetch_modrinth_project_versions_cmd,
+            search_curseforge_mods_cmd,
+            fetch_curseforge_mod_files_cmd,
+            get_curseforge_mod_details_cmd,
+            set_curseforge_api_key_cmd,
+            get_curseforge_api_key_status_cmd,
+            verify_java_runtime_cmd,
+            get_crash_fixes_cmd,
+            apply_crash_fix_cmd,
+            get_server_autopilot_cmd,
+            save_server_autopilot_cmd,
             prepare_server_directory_cmd,
             create_modpack_folder_cmd,
             update_modpack_folder_cmd,
@@ -7094,6 +7997,7 @@ mod tests {
             client_side: "optional".to_string(),
             server_side: "required".to_string(),
             loader: "fabric".to_string(),
+            source: "modrinth".to_string(),
         }
     }
 
@@ -7136,6 +8040,16 @@ mod tests {
         assert!(validate_mod_file(&download_file(
             "mod.jar",
             "https://cdn.modrinth.com/data/project123/versions/version123/mod.jar"
+        ))
+        .is_ok());
+        assert!(validate_mod_file(&download_file(
+            "jei.jar",
+            "https://edge.forgecdn.net/files/9882/487/jei-1.20.1-forge-15.75.0.244.jar"
+        ))
+        .is_ok());
+        assert!(validate_mod_file(&download_file(
+            "jei.jar",
+            "https://mediafilez.forgecdn.net/files/9882/487/jei-1.20.1-forge-15.75.0.244.jar"
         ))
         .is_ok());
     }

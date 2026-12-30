@@ -69,6 +69,7 @@ import {
   DEFAULT_GIT_CONFIG,
   DEFAULT_BACKUP_CONFIG,
   DEFAULT_MEMORY_CONFIG,
+  requiredJavaMajorForMc,
 } from '../lib/types';
 import type {
   DomainAccessMode,
@@ -1202,6 +1203,7 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
   const handleMinecraftVersionChange = useCallback((version: string) => {
     updateField('version', version);
     updateField('loaderVersion', '');
+    updateField('java.version', requiredJavaMajorForMc(version));
     setSelectedMods([]);
   }, [updateField]);
 

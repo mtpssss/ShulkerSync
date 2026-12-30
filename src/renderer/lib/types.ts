@@ -499,6 +499,35 @@ export interface ModpackDiskModEntry {
   loader: string;
   serverSide: string;
   onDisk: boolean;
+  source?: string;
+}
+
+export interface JavaVerificationResult {
+  valid: boolean;
+  resolvedPath: string;
+  version: string;
+  major?: number | null;
+  vendor: string;
+  architecture: string;
+  requiredMajor?: number | null;
+  compatible: boolean;
+  message: string;
+}
+
+export interface CrashFixAction {
+  id: string;
+  label: string;
+  description: string;
+  kind: 'accept_eula' | 'install_java' | 'switch_port' | 'disable_mod' | 'increase_ram' | string;
+  value?: string | null;
+}
+
+export interface ServerAutopilotConfig {
+  autoRestartOnCrash: boolean;
+  maxCrashRestarts: number;
+  scheduledRestartHours: number;
+  backupBeforeRestart: boolean;
+  warnPlayersBeforeRestart: boolean;
 }
 
 export interface GithubDeviceFlowStart {
@@ -839,6 +868,20 @@ export const MINECRAFT_VERSIONS = [
 ];
 
 export const JAVA_VERSIONS = ['25', '21', '17', '11', '8'];
+
+export function requiredJavaMajorForMc(mcVersion: string): string {
+  const nums = mcVersion
+    .split(/[^\d]+/)
+    .filter(Boolean)
+    .map(n => Number.parseInt(n, 10));
+  if (nums.length >= 1 && nums[0] >= 26) return '25';
+  if (nums.length >= 3 && nums[0] === 1 && (nums[1] > 20 || (nums[1] === 20 && nums[2] >= 5))) {
+    return '21';
+  }
+  if (nums.length >= 2 && nums[0] === 1 && nums[1] > 20) return '21';
+  if (nums.length >= 2 && nums[0] === 1 && nums[1] >= 17) return '17';
+  return '8';
+}
 
 export const JAVA_VERSION_INFO: Record<string, { label: string; mcRange: string }> = {
   '25': { label: 'Java 25 LTS', mcRange: 'MC 26.1+ (Latest)' },

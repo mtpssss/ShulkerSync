@@ -57,6 +57,7 @@ import { useT } from '../lib/i18n';
 import { useGithubAccountStore, useServersStore } from '../lib/store';
 import {
   applyModpackToServer,
+  inferModSource,
   scanModpackMods,
   syncModpackCustomMods,
   uploadCustomModpackMods,
@@ -1983,10 +1984,15 @@ export function ModpackDetailPage() {
         loader: s.loader,
         serverSide: s.serverSide,
         onDisk: false,
+        source: inferModSource(s),
         queuedOnly: true,
       }));
 
-    const baseList = diskMods.map(d => ({ ...d, queuedOnly: false }));
+    const baseList = diskMods.map(d => ({
+      ...d,
+      source: inferModSource({ source: d.source, projectId: d.projectId }),
+      queuedOnly: false,
+    }));
     const combined = [...queuedExtras, ...baseList];
 
     const q = modSearch.trim().toLowerCase();
@@ -2898,6 +2904,35 @@ export function ModpackDetailPage() {
                           <Badge variant="neutral" size="sm" className="font-mono text-[10px]">
                             {mod.versionNumber}
                           </Badge>
+                          {(() => {
+                            const src = inferModSource({ source: mod.source, projectId: mod.projectId });
+                            if (src === 'curseforge') {
+                              return (
+                                <span className="inline-flex shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-amber-400">
+                                  CurseForge
+                                </span>
+                              );
+                            }
+                            if (src === 'vault') {
+                              return (
+                                <span className="inline-flex shrink-0 items-center rounded-md border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-sky-400">
+                                  Vault
+                                </span>
+                              );
+                            }
+                            if (src === 'custom') {
+                              return (
+                                <span className="inline-flex shrink-0 items-center rounded-md border border-border-secondary bg-bg-tertiary px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-text-secondary">
+                                  Local JAR
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className="inline-flex shrink-0 items-center rounded-md border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-emerald-400">
+                                Modrinth
+                              </span>
+                            );
+                          })()}
                           {mod.queuedOnly ? (
                             <Badge variant="warning" size="sm" className="font-mono text-[9px]">
                               QUEUED
