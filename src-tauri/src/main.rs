@@ -3,6 +3,7 @@
 mod curseforge;
 mod discord_rpc;
 mod github_social;
+mod multimc;
 mod server_extras;
 mod tunnel;
 
@@ -614,6 +615,8 @@ pub struct ModpackFolderRecord {
     pub icon: Option<String>,
     #[serde(default)]
     pub mods: Vec<ModpackModRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_launcher: Option<multimc::LinkedLauncherInfo>,
     #[serde(default = "Local::now")]
     pub created_at: DateTime<Local>,
 }
@@ -1404,6 +1407,30 @@ impl ServerManager {
                     orphan_pid
                 ),
             );
+        }
+
+        // Auto-strip any client-only mods from modded server `mods/` before starting Java
+        if matches!(
+            config.r#type.to_lowercase().as_str(),
+            "fabric" | "forge" | "neoforge" | "quilt" | "custom"
+        ) {
+            let purge = server_extras::purge_client_only_mods_in_dir(&server_dir, None);
+            if purge.removed_count > 0 {
+                let preview = purge.removed_names.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+                let suffix = if purge.removed_names.len() > 6 { "…" } else { "" };
+                Self::emit_log(
+                    &app,
+                    &server_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "Automatically removed {} client-only mod{} before startup: {}{}",
+                        purge.removed_count,
+                        if purge.removed_count == 1 { "" } else { "s" },
+                        preview,
+                        suffix
+                    ),
+                );
+            }
         }
 
         // Auto-install exact required Java if auto-detect is enabled and the required major version is missing
@@ -5639,6 +5666,7 @@ async fn create_modpack_folder_cmd(
         path: pack_dir.to_string_lossy().into_owned(),
         icon: icon_data,
         mods: files.iter().map(modpack_mod_record).collect(),
+        linked_launcher: None,
         created_at: Local::now(),
     };
     let metadata_path = pack_dir.join("modrinth-pack.json");
@@ -5684,6 +5712,7 @@ async fn update_modpack_folder_cmd(
     let metadata = serde_json::to_vec_pretty(&record).map_err(|error| error.to_string())?;
     std::fs::write(pack_dir.join("modrinth-pack.json"), metadata)
         .map_err(|error| format!("Mods were downloaded, but pack metadata could not be saved: {}", error))?;
+    multimc::auto_sync_linked_launcher_if_enabled(&pack_id);
     Ok(record)
 }
 
@@ -5842,6 +5871,7 @@ async fn upload_custom_modpack_mods_cmd(
     let metadata = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     std::fs::write(pack_dir.join("modrinth-pack.json"), metadata)
         .map_err(|e| format!("Could not update modpack metadata: {}", e))?;
+    multimc::auto_sync_linked_launcher_if_enabled(&pack_id);
     Ok(record)
 }
 
@@ -6074,13 +6104,15 @@ async fn create_server(
     if state.servers.lock().unwrap().contains_key(&config.id) {
         return Err("A server with this ID already exists".to_string());
     }
-    if !files.is_empty() {
+    let server_files: Vec<ModrinthDownloadFile> = files
+        .into_iter()
+        .filter(|file| !file.server_side.eq_ignore_ascii_case("unsupported"))
+        .collect();
+    if !server_files.is_empty() {
         if !is_modrinth_loader(&config.server_type) {
             return Err("Mods can only be installed with Fabric, Forge, NeoForge, or Quilt".to_string());
         }
-        if files.iter().any(|file| {
-            file.loader != config.server_type || file.server_side == "unsupported"
-        }) {
+        if server_files.iter().any(|file| file.loader != config.server_type) {
             return Err("The selected mods are not compatible with this server core".to_string());
         }
     }
@@ -6113,17 +6145,17 @@ async fn create_server(
     );
     let (server_jar, server_launch_args) = install_server_core(&config, &server_dir).await?;
     let installed_server_jar = server_jar.clone();
-    if !files.is_empty() {
+    if !server_files.is_empty() {
         emit_server_create_progress(
             &app,
             &config.id,
             "mods",
             55,
-            &format!("Downloading {} mod{}…", files.len(), if files.len() == 1 { "" } else { "s" }),
+            &format!("Downloading {} server-compatible mod{}…", server_files.len(), if server_files.len() == 1 { "" } else { "s" }),
         );
         download_mod_files(
             &server_dir.join("mods"),
-            &files,
+            &server_files,
             DownloadProgressTarget::ServerCreate {
                 app: &app,
                 server_id: &config.id,
@@ -6132,6 +6164,7 @@ async fn create_server(
             },
         )
         .await?;
+        let _ = server_extras::purge_client_only_mods_in_dir(&server_dir, None);
     } else {
         emit_server_create_progress(&app, &config.id, "finalizing", 85, "Configuring server properties & EULA…");
     }
@@ -6345,6 +6378,7 @@ async fn materialize_shared_server_cmd(
         "Applying synced server manifest, EULA & properties…",
     );
     server_extras::ensure_eula_accepted(&server_dir)?;
+    let _ = server_extras::purge_client_only_mods_in_dir(&server_dir, None);
     let mut temp_native = config.into_server_config(server_jar.clone(), server_launch_args);
     server_extras::apply_server_manifest_to_config(&server_dir, &mut temp_native);
     if !server_dir.join("server.properties").exists() {
@@ -6396,6 +6430,7 @@ async fn apply_modpack_to_server_cmd(
     state: State<'_, AppState>,
     pack_id: String,
     server_id: String,
+    clean_existing: Option<bool>,
 ) -> Result<server_extras::ApplyModpackResult, String> {
     check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "applying a modpack")?;
     let server_dir = {
@@ -6405,9 +6440,103 @@ async fn apply_modpack_to_server_cmd(
             .map(|s| PathBuf::from(&s.server_dir))
             .ok_or_else(|| format!("Server not found: {}", server_id))?
     };
-    tokio::task::spawn_blocking(move || server_extras::apply_modpack_to_server(&pack_id, &server_dir))
+    let clean = clean_existing.unwrap_or(true);
+    tokio::task::spawn_blocking(move || server_extras::apply_modpack_to_server(&pack_id, &server_dir, clean))
         .await
         .map_err(|e| format!("Apply modpack task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn clean_server_client_mods_cmd(
+    state: State<'_, AppState>,
+    server_id: String,
+) -> Result<server_extras::ClientModPurgeResult, String> {
+    check_server_acl(&state, &server_id, |p| p.can_edit_config_mods, "cleaning client-only mods")?;
+    let server_dir = {
+        let servers = state.servers.lock().unwrap();
+        servers
+            .get(&server_id)
+            .map(|s| PathBuf::from(&s.server_dir))
+            .ok_or_else(|| format!("Server not found: {}", server_id))?
+    };
+    tokio::task::spawn_blocking(move || server_extras::purge_client_only_mods_in_dir(&server_dir, None))
+        .await
+        .map_err(|e| format!("Clean client mods task failed: {}", e))
+}
+
+#[tauri::command]
+async fn detect_launcher_instances_cmd(
+    extra_roots: Option<Vec<String>>,
+) -> Result<Vec<multimc::DetectedLauncherInstance>, String> {
+    let extras: Vec<PathBuf> = extra_roots
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    tokio::task::spawn_blocking(move || multimc::detect_launcher_instances(&extras))
+        .await
+        .map_err(|e| format!("Detect launcher instances failed: {}", e))
+}
+
+#[tauri::command]
+async fn inspect_launcher_instance_cmd(
+    path: String,
+) -> Result<multimc::DetectedLauncherInstance, String> {
+    let p = PathBuf::from(path);
+    tokio::task::spawn_blocking(move || multimc::inspect_instance_path(&p, None))
+        .await
+        .map_err(|e| format!("Inspect launcher instance failed: {}", e))?
+}
+
+#[tauri::command]
+async fn link_modpack_launcher_cmd(
+    pack_id: String,
+    target_path: String,
+    launcher_override: Option<String>,
+    auto_sync: Option<bool>,
+    sync_configs: Option<bool>,
+) -> Result<ModpackFolderRecord, String> {
+    let p = PathBuf::from(target_path);
+    let auto = auto_sync.unwrap_or(true);
+    let configs = sync_configs.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        multimc::link_modpack_to_launcher(&pack_id, &p, launcher_override, auto, configs)
+    })
+    .await
+    .map_err(|e| format!("Link launcher task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn unlink_modpack_launcher_cmd(pack_id: String) -> Result<ModpackFolderRecord, String> {
+    tokio::task::spawn_blocking(move || multimc::unlink_modpack_from_launcher(&pack_id))
+        .await
+        .map_err(|e| format!("Unlink launcher task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn sync_modpack_to_launcher_cmd(
+    pack_id: String,
+) -> Result<(ModpackFolderRecord, multimc::LauncherSyncResult), String> {
+    tokio::task::spawn_blocking(move || multimc::sync_modpack_to_launcher(&pack_id))
+        .await
+        .map_err(|e| format!("Sync to launcher task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn pull_modpack_from_launcher_cmd(
+    pack_id: String,
+) -> Result<(ModpackFolderRecord, multimc::LauncherSyncResult), String> {
+    multimc::pull_modpack_from_launcher(&pack_id).await
+}
+
+#[tauri::command]
+async fn create_modpack_from_launcher_cmd(
+    instance_path: String,
+    custom_name: Option<String>,
+    auto_sync: Option<bool>,
+) -> Result<(ModpackFolderRecord, multimc::LauncherSyncResult), String> {
+    let p = PathBuf::from(instance_path);
+    multimc::create_modpack_from_launcher(&p, custom_name, auto_sync.unwrap_or(true)).await
 }
 
 #[tauri::command]
@@ -6886,7 +7015,9 @@ async fn toggle_modpack_mod_cmd(
     file_name: String,
     enabled: bool,
 ) -> Result<Vec<server_extras::ModpackDiskModEntry>, String> {
-    server_extras::toggle_modpack_mod(&pack_id, &file_name, enabled)
+    let result = server_extras::toggle_modpack_mod(&pack_id, &file_name, enabled)?;
+    multimc::auto_sync_linked_launcher_if_enabled(&pack_id);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -6894,7 +7025,9 @@ async fn remove_modpack_mod_cmd(
     pack_id: String,
     file_name: String,
 ) -> Result<ModpackFolderRecord, String> {
-    server_extras::remove_modpack_mod(&pack_id, &file_name)
+    let result = server_extras::remove_modpack_mod(&pack_id, &file_name)?;
+    multimc::auto_sync_linked_launcher_if_enabled(&pack_id);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -7874,6 +8007,14 @@ pub fn run() {
             github_discover_shared_servers_cmd,
             materialize_shared_server_cmd,
             apply_modpack_to_server_cmd,
+            clean_server_client_mods_cmd,
+            detect_launcher_instances_cmd,
+            inspect_launcher_instance_cmd,
+            link_modpack_launcher_cmd,
+            unlink_modpack_launcher_cmd,
+            sync_modpack_to_launcher_cmd,
+            pull_modpack_from_launcher_cmd,
+            create_modpack_from_launcher_cmd,
             get_system_memory_cmd,
             discord_rpc_status_cmd,
             discord_rpc_set_enabled_cmd,

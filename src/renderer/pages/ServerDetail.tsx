@@ -74,6 +74,7 @@ import { useToast } from '../components/ui/Toast';
 import {
   acceptServerEula,
   applyCrashFix,
+  cleanServerClientMods,
   detectJavaInstallations,
   downloadJava,
   getCrashFixes,
@@ -2543,7 +2544,40 @@ function ServerFilesTab({ server }: { server: ServerConfig }) {
   const [currentPath, setCurrentPath] = useState('');
   const [entries, setEntries] = useState<ServerFileEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [cleaningClientMods, setCleaningClientMods] = useState(false);
   const { addToast } = useToast();
+  const isModded = ['fabric', 'forge', 'neoforge', 'quilt', 'custom'].includes(
+    server.type.toLowerCase(),
+  );
+
+  const handleCleanClientMods = async () => {
+    setCleaningClientMods(true);
+    try {
+      const res = await cleanServerClientMods(server.id);
+      if (res.removedCount > 0) {
+        const preview = res.removedNames.slice(0, 5).join(', ');
+        const suffix = res.removedNames.length > 5 ? '…' : '';
+        addToast({
+          type: 'success',
+          title: `Removed ${res.removedCount} client-only mod${res.removedCount === 1 ? '' : 's'}`,
+          message: `${preview}${suffix}`,
+        });
+        if (currentPath.toLowerCase() === 'mods') {
+          void loadDir(currentPath);
+        }
+      } else {
+        addToast({
+          type: 'info',
+          title: 'Mods folder is clean',
+          message: 'No client-only mods were found in this server’s mods/ folder.',
+        });
+      }
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not clean client mods', message: String(cause) });
+    } finally {
+      setCleaningClientMods(false);
+    }
+  };
 
   const loadDir = useCallback(
     async (relPath: string) => {
@@ -2617,7 +2651,18 @@ function ServerFilesTab({ server }: { server: ServerConfig }) {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isModded && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={cleaningClientMods}
+              leftIcon={<Sparkles className="h-3.5 w-3.5" />}
+              onClick={() => void handleCleanClientMods()}
+            >
+              Clean Client Mods
+            </Button>
+          )}
           <Button
             variant="secondary"
             size="sm"

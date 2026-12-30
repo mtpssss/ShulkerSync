@@ -45,10 +45,12 @@ import { useGithubAccountStore, useServersStore } from '../lib/store';
 import { useServerEventsStore } from '../lib/serverEvents';
 import { useToast } from '../components/ui/Toast';
 import {
+  applyModpackToServer,
   createServer as createServerCommand,
   deleteServer as deleteServerCommand,
   duplicateServer as duplicateServerCommand,
   getServerTunnelStatuses,
+  listModpackFolders,
   materializeSharedServer,
   openExternalUrl,
   openLocalFolder,
@@ -80,7 +82,7 @@ import type {
 } from '../lib/types';
 import { CoreVersionSelector, MODDED_LOADERS } from '../components/minecraft/CoreVersionSelector';
 import { ModrinthModPicker } from '../components/minecraft/ModrinthModPicker';
-import type { ModrinthModSelection } from '../lib/minecraftApi';
+import type { ModpackFolderRecord, ModrinthModSelection } from '../lib/minecraftApi';
 
 // ========================================
 // Server List Page
@@ -154,6 +156,7 @@ export function ServersList() {
     config: Partial<ServerConfig>,
     selectedMods: ModrinthModSelection[] = [],
     serverIcon?: number[],
+    applyModpackId?: string | null,
   ) => {
     const newServer: ServerConfig = {
       id: generateId('srv_'),
@@ -184,9 +187,19 @@ export function ServersList() {
 
     newServer.serverJar = await createServerCommand(newServer, selectedMods, serverIcon);
     addServer(newServer);
+    let modpackSummary = '';
+    if (applyModpackId) {
+      try {
+        const res = await applyModpackToServer(applyModpackId, newServer.id, true);
+        const removedTotal = res.skippedClientOnly + (res.removedClientOnly ?? 0);
+        modpackSummary = ` · ${res.copied} server mods copied` + (removedTotal > 0 ? `, ${removedTotal} client-only removed` : '');
+      } catch (err) {
+        addToast({ type: 'warning', title: 'Server created, modpack apply failed', message: String(err) });
+      }
+    }
     setCreateOpen(false);
     selectServer(newServer.id);
-    addToast({ type: 'success', title: 'Server created', message: `${newServer.name} is ready to configure` });
+    addToast({ type: 'success', title: 'Server created', message: `${newServer.name} is ready to configure${modpackSummary}` });
     navigate(`/servers/${newServer.id}`);
   };
 
@@ -1062,6 +1075,7 @@ interface ServerFormModalProps {
     config: Partial<ServerConfig>,
     selectedMods: ModrinthModSelection[],
     serverIcon?: number[],
+    applyModpackId?: string | null,
   ) => void | Promise<void>;
   title: string;
   initialData?: ServerConfig;
@@ -1085,6 +1099,8 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<'basic' | 'mods' | 'java' | 'network' | 'git' | 'backups'>('basic');
   const [selectedMods, setSelectedMods] = useState<ModrinthModSelection[]>([]);
+  const [savedModpacks, setSavedModpacks] = useState<ModpackFolderRecord[]>([]);
+  const [selectedModpackId, setSelectedModpackId] = useState<string>('');
   const [serverIcon, setServerIcon] = useState<number[] | null>(null);
   const [serverIconPreview, setServerIconPreview] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -1129,6 +1145,12 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
         });
       }
       setSelectedMods([]);
+      setSelectedModpackId('');
+      if (!initialData && isTauri()) {
+        listModpackFolders()
+          .then(setSavedModpacks)
+          .catch(() => setSavedModpacks([]));
+      }
       setServerIcon(null);
       setServerIconPreview(initialData?.icon?.startsWith('data:image/') ? initialData.icon : null);
       setFormError(null);
@@ -1278,7 +1300,7 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
         ...formData,
         mods: initialData ? formData.mods || [] : mods,
         icon: serverIcon ? 'server-icon.png' : formData.icon,
-      }, initialData ? [] : selectedMods, serverIcon ?? undefined);
+      }, initialData ? [] : selectedMods, serverIcon ?? undefined, !initialData && selectedModpackId ? selectedModpackId : null);
     } catch (cause) {
       const message = String(cause);
       setFormError(`Could not create the server: ${message}`);
@@ -1395,15 +1417,41 @@ function ServerFormModal({ open, onClose, onSubmit, title, initialData }: Server
                 />
               )}
               {activeTab === 'mods' && !initialData && MODDED_LOADERS.includes(formData.type as ServerType) && (
-                <ModrinthModPicker
-                  minecraftVersion={formData.version || ''}
-                  loader={formData.type || 'fabric'}
-                  selectedMods={selectedMods}
-                  onAdd={mod => setSelectedMods(previous => [...previous, mod])}
-                  onRemove={projectId => setSelectedMods(previous =>
-                    previous.filter(mod => mod.projectId !== projectId)
+                <div className="space-y-4">
+                  {savedModpacks.length > 0 && (
+                    <div className="rounded-xl border border-border-primary bg-bg-tertiary/40 p-4 space-y-2.5">
+                      <Select
+                        label="Load from Saved Modpack (Optional)"
+                        value={selectedModpackId}
+                        onChange={e => setSelectedModpackId(e.target.value)}
+                        options={[
+                          { value: '', label: 'None — pick mods manually below' },
+                          ...savedModpacks.map(p => {
+                            const compat =
+                              p.loader.toLowerCase() === (formData.type || '').toLowerCase() &&
+                              p.minecraftVersion === (formData.version || '');
+                            return {
+                              value: p.id,
+                              label: `${p.name} (${p.loader.toUpperCase()} · MC ${p.minecraftVersion} · ${p.mods.length} mods)${compat ? ' ✓' : ' — diff version/loader'}`,
+                            };
+                          }),
+                        ]}
+                      />
+                      <p className="text-[11px] text-text-muted">
+                        Client-only mods (Sodium, Iris, ModMenu, Xaero&apos;s, etc.) are automatically skipped and removed from the server&apos;s <code className="font-mono">mods/</code> folder.
+                      </p>
+                    </div>
                   )}
-                />
+                  <ModrinthModPicker
+                    minecraftVersion={formData.version || ''}
+                    loader={formData.type || 'fabric'}
+                    selectedMods={selectedMods}
+                    onAdd={mod => setSelectedMods(previous => [...previous, mod])}
+                    onRemove={projectId => setSelectedMods(previous =>
+                      previous.filter(mod => mod.projectId !== projectId)
+                    )}
+                  />
+                </div>
               )}
               {activeTab === 'java' && (
                 <JavaTab formData={formData} updateField={updateField} />

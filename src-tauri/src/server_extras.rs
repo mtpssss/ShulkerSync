@@ -3094,6 +3094,20 @@ pub struct ApplyModpackResult {
     pub copied: usize,
     pub skipped_client_only: usize,
     pub skipped_names: Vec<String>,
+    #[serde(default)]
+    pub removed_client_only: usize,
+    #[serde(default)]
+    pub removed_names: Vec<String>,
+    #[serde(default)]
+    pub replaced_stale: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientModPurgeResult {
+    pub removed_count: usize,
+    pub removed_names: Vec<String>,
+    pub removed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3121,14 +3135,21 @@ fn known_client_only_mod_id(mod_id: &str) -> bool {
             | "xaerominimap"
             | "xaeroworldmap"
             | "lambdynamiclights"
+            | "ryoamiclights"
+            | "dynamiclights"
             | "entity_texture_features"
             | "entity_model_features"
             | "immediatelyfast"
             | "reeses-sodium-options"
+            | "reeses_sodium_options"
             | "sodium-extra"
+            | "sodiumextra"
+            | "sodiumoptionsapi"
             | "continuity"
             | "zoomify"
             | "ok_zoomer"
+            | "wi_zoom"
+            | "logical_zoom"
             | "sound_physics_remastered"
             | "presencefootsteps"
             | "firstperson"
@@ -3140,8 +3161,11 @@ fn known_client_only_mod_id(mod_id: &str) -> bool {
             | "minihud"
             | "tweakeroo"
             | "itemscroller"
+            | "malilib"
             | "rubidium"
             | "embeddium"
+            | "embeddium_extra"
+            | "textrues_embeddium_options"
             | "indium"
             | "ebe"
             | "enhancedblockentities"
@@ -3158,6 +3182,7 @@ fn known_client_only_mod_id(mod_id: &str) -> bool {
             | "shulkerboxtooltip"
             | "legendarytooltips"
             | "chat_heads"
+            | "chatheads"
             | "eatinganimationid"
             | "visuality"
             | "falling_leaves"
@@ -3166,9 +3191,175 @@ fn known_client_only_mod_id(mod_id: &str) -> bool {
             | "betterf3"
             | "fancymenu"
             | "drippyloadingscreen"
+            | "konkrete"
+            | "melody"
             | "citresewn"
             | "animatica"
+            | "capes"
+            | "waveycapes"
+            | "ears"
+            | "detailab"
+            | "neat"
+            | "torohealth"
+            | "betterthirdperson"
+            | "shouldersurfing"
+            | "cameraoverhaul"
+            | "camera_utils"
+            | "borderlessmining"
+            | "fabrishot"
+            | "screenshot_to_clipboard"
+            | "fpsreducer"
+            | "boostedbrightness"
+            | "gammautils"
+            | "fullbright"
+            | "replaymod"
+            | "flashback"
+            | "worldeditcui"
+            | "bobby"
+            | "voxy"
+            | "nvidium"
+            | "vulkanmod"
+            | "advancementplaques"
+            | "itemborders"
+            | "equipmentcompare"
+            | "make_bubbles_pop"
+            | "particular"
+            | "subtle_effects"
+            | "explosiveenhancement"
+            | "status_effect_bars"
+            | "raised"
+            | "smoothboot"
+            | "lazydfu"
+            | "exordium"
+            | "polytone"
+            | "morechathistory"
+            | "modelfix"
+            | "language_reload"
+            | "rrls"
+            | "iceberg"
+            | "prism"
     )
+}
+
+fn known_client_only_filename(file_name: &str) -> bool {
+    let lower = file_name.trim().to_lowercase();
+    let base = lower
+        .trim_end_matches(".disabled")
+        .trim_end_matches(".jar");
+    const PREFIXES: &[&str] = &[
+        "sodium-",
+        "sodium+",
+        "iris-",
+        "oculus-",
+        "optifine_",
+        "optifine-",
+        "modmenu-",
+        "embeddium-",
+        "rubidium-",
+        "indium-",
+        "xaerominimap",
+        "xaero_minimap",
+        "xaeroworldmap",
+        "xaero_worldmap",
+        "lambdynamiclights",
+        "entity_texture_features",
+        "entity_model_features",
+        "immediatelyfast-",
+        "reeses_sodium_options",
+        "sodium-extra",
+        "continuity-",
+        "zoomify-",
+        "ok_zoomer",
+        "dynamic-fps",
+        "dynamicfps",
+        "entityculling",
+        "moreculling",
+        "litematica-",
+        "minihud-",
+        "tweakeroo-",
+        "itemscroller-",
+        "fancymenu",
+        "drippyloadingscreen",
+        "replaymod",
+        "flashback-",
+        "nvidium-",
+        "vulkanmod-",
+        "bobby-",
+        "voxy-",
+        "mousetweaks-",
+        "controlling-",
+        "betterf3-",
+        "chat_heads-",
+        "notenoughanimations",
+        "3dskinlayers",
+        "skinlayers3d",
+        "waveycapes",
+        "firstperson-",
+    ];
+    PREFIXES.iter().any(|p| base.starts_with(p))
+}
+
+fn mixin_configs_are_client_only(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    mixins_val: Option<&serde_json::Value>,
+) -> bool {
+    let Some(arr) = mixins_val.and_then(|v| v.as_array()) else {
+        return true;
+    };
+    if arr.is_empty() {
+        return true;
+    }
+    let mut saw_any = false;
+    for item in arr {
+        let (cfg_name, explicit_env) = if let Some(s) = item.as_str() {
+            (s, None)
+        } else if let Some(obj) = item.as_object() {
+            let cfg = obj.get("config").and_then(|v| v.as_str()).unwrap_or("");
+            let env = obj.get("environment").and_then(|v| v.as_str());
+            (cfg, env)
+        } else {
+            continue;
+        };
+        if let Some(env) = explicit_env {
+            if env.eq_ignore_ascii_case("client") {
+                saw_any = true;
+                continue;
+            }
+            return false;
+        }
+        if cfg_name.is_empty() {
+            continue;
+        }
+        let Ok(mut entry) = archive.by_name(cfg_name) else {
+            return false;
+        };
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut entry, &mut raw).is_err() {
+            return false;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let common_empty = json
+            .get("mixins")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+        let server_empty = json
+            .get("server")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+        let has_client = json
+            .get("client")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !common_empty || !server_empty || !has_client {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
 }
 
 fn compute_file_sha1(path: &Path) -> String {
@@ -3246,6 +3437,34 @@ pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
                             _ => {}
                         }
                     }
+                    // Heuristic: Fabric mod with ONLY client/modmenu entrypoints and no common/server mixins
+                    if !is_client_only && server_side != "required" {
+                        if let Some(eps) = json.get("entrypoints").and_then(|v| v.as_object()) {
+                            let has_client_ep = eps
+                                .get("client")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                                || eps
+                                    .get("modmenu")
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|a| !a.is_empty());
+                            let has_common_or_server_ep = ["main", "server", "preLaunch"]
+                                .iter()
+                                .any(|k| {
+                                    eps.get(*k)
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                                });
+                            if has_client_ep
+                                && !has_common_or_server_ep
+                                && mixin_configs_are_client_only(&mut archive, json.get("mixins"))
+                            {
+                                is_client_only = true;
+                                client_side = "required".to_string();
+                                server_side = "unsupported".to_string();
+                            }
+                        }
+                    }
                 }
             }
             // 2. Quilt (`quilt.mod.json`)
@@ -3269,6 +3488,27 @@ pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
                             server_side = "unsupported".to_string();
                         }
                     }
+                    if !is_client_only {
+                        if let Some(eps) = json.pointer("/quilt_loader/entrypoints").and_then(|v| v.as_object()) {
+                            let has_client_ep = eps
+                                .get("client_init")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty());
+                            let has_common_ep = ["init", "server_init"].iter().any(|k| {
+                                eps.get(*k)
+                                    .and_then(|v| v.as_array())
+                                    .is_some_and(|a| !a.is_empty())
+                            });
+                            if has_client_ep
+                                && !has_common_ep
+                                && mixin_configs_are_client_only(&mut archive, json.get("mixin"))
+                            {
+                                is_client_only = true;
+                                client_side = "required".to_string();
+                                server_side = "unsupported".to_string();
+                            }
+                        }
+                    }
                 }
             }
             // 3. NeoForge / Forge (`META-INF/neoforge.mods.toml` or `META-INF/mods.toml`)
@@ -3279,7 +3519,8 @@ pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
                 let name_re = regex::Regex::new(r#"(?m)^\s*displayName\s*=\s*"([^"]+)""#).ok();
                 let ver_re = regex::Regex::new(r#"(?m)^\s*version\s*=\s*"([^"]+)""#).ok();
                 let client_only_re = regex::Regex::new(r#"(?mi)^\s*clientSideOnly\s*=\s*true"#).ok();
-                let display_test_re = regex::Regex::new(r#"(?mi)displayTest\s*=\s*"IGNORE_ALL_VERSION""#).ok();
+                let display_test_re = regex::Regex::new(r#"(?mi)displayTest\s*=\s*"(?:IGNORE_ALL_VERSION|NONE)""#).ok();
+                let side_client_re = regex::Regex::new(r#"(?mi)side\s*=\s*"CLIENT""#).ok();
 
                 if let Some(cap) = id_re.and_then(|r| r.captures(&raw)) {
                     mod_id = Some(cap[1].to_string());
@@ -3301,7 +3542,7 @@ pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
                     client_side = "required".to_string();
                     server_side = "unsupported".to_string();
                 } else if display_test_re.is_some_and(|r| r.is_match(&raw))
-                    && raw.to_lowercase().contains("side=\"client\"")
+                    && side_client_re.is_some_and(|r| r.is_match(&raw))
                 {
                     is_client_only = true;
                     client_side = "required".to_string();
@@ -3340,6 +3581,10 @@ pub fn inspect_jar_metadata(jar_path: &Path) -> JarModInfo {
                 client_side = "required".to_string();
                 server_side = "unsupported".to_string();
             }
+        } else if known_client_only_filename(&file_name) {
+            is_client_only = true;
+            client_side = "required".to_string();
+            server_side = "unsupported".to_string();
         }
     }
 
@@ -3516,11 +3761,98 @@ pub async fn identify_jars_with_modrinth(
         .collect()
 }
 
+/// Scans `<server_dir>/mods` and permanently removes any client-only `.jar` mods
+/// detected via optional modpack metadata, JAR internals (`fabric.mod.json` / `quilt.mod.json` / `mods.toml`),
+/// or known client-only mod IDs/filename prefixes.
+pub fn purge_client_only_mods_in_dir(
+    server_dir: &Path,
+    pack_meta: Option<&[crate::ModpackModRecord]>,
+) -> ClientModPurgeResult {
+    let mods_dir = server_dir.join("mods");
+    if !mods_dir.is_dir() {
+        return ClientModPurgeResult {
+            removed_count: 0,
+            removed_names: Vec::new(),
+            removed_files: Vec::new(),
+        };
+    }
+
+    let mut meta_by_file: HashMap<String, &crate::ModpackModRecord> = HashMap::new();
+    if let Some(list) = pack_meta {
+        for m in list {
+            meta_by_file.insert(m.file_name.to_lowercase(), m);
+        }
+    }
+
+    let mut removed_names = Vec::new();
+    let mut removed_files = Vec::new();
+
+    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.to_lowercase().ends_with(".jar") {
+                continue;
+            }
+
+            let mut should_remove = false;
+            let mut display_name = name.clone();
+
+            if let Some(meta) = meta_by_file.get(&name.to_lowercase()) {
+                if meta.server_side.eq_ignore_ascii_case("unsupported") {
+                    should_remove = true;
+                    if !meta.title.trim().is_empty() {
+                        display_name = meta.title.clone();
+                    }
+                }
+            }
+
+            if !should_remove {
+                let info = inspect_jar_metadata(&path);
+                if info.is_client_only {
+                    should_remove = true;
+                    if !info.name.trim().is_empty() {
+                        display_name = info.name;
+                    }
+                }
+            }
+
+            if should_remove && std::fs::remove_file(&path).is_ok() {
+                removed_names.push(display_name);
+                removed_files.push(name);
+            }
+        }
+    }
+
+    ClientModPurgeResult {
+        removed_count: removed_files.len(),
+        removed_names,
+        removed_files,
+    }
+}
+
 /// Copies all enabled SERVER-COMPATIBLE `.jar` files from a local modpack into `<server_dir>/mods`,
-/// automatically filtering out client-only mods (both from modpack metadata and from `.jar` internals).
-pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<ApplyModpackResult, String> {
+/// automatically skipping client-only mods and purging any client-only (and optionally stale) mods
+/// already present in the server's `mods/` folder.
+pub fn apply_modpack_to_server(
+    pack_id: &str,
+    server_dir: &Path,
+    clean_existing: bool,
+) -> Result<ApplyModpackResult, String> {
     let base_dir = modpack_base_dir()?;
     let (pack_dir, record) = find_modpack_by_id(&base_dir, pack_id)?;
+    apply_modpack_dir_to_server(&pack_dir, &record, server_dir, clean_existing)
+}
+
+pub(crate) fn apply_modpack_dir_to_server(
+    pack_dir: &Path,
+    record: &crate::ModpackFolderRecord,
+    server_dir: &Path,
+    clean_existing: bool,
+) -> Result<ApplyModpackResult, String> {
     let src_mods = pack_dir.join("mods");
     if !src_mods.is_dir() {
         return Err("This modpack has no downloaded mods yet.".to_string());
@@ -3534,7 +3866,8 @@ pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<Apply
         meta_by_file.insert(m.file_name.to_lowercase(), m);
     }
 
-    let mut copied = 0usize;
+    // First pass: determine server-compatible JARs from the modpack
+    let mut to_copy: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped_names: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&src_mods)
         .map_err(|e| format!("Could not read modpack mods folder: {}", e))?
@@ -3549,7 +3882,7 @@ pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<Apply
             continue;
         }
 
-        // 1. Check Modrinth / manifest server_side metadata
+        // 1. Check Modrinth / CurseForge / manifest server_side metadata
         if let Some(meta) = meta_by_file.get(&name.to_lowercase()) {
             if meta.server_side.eq_ignore_ascii_case("unsupported") {
                 skipped_names.push(if meta.title.is_empty() { name } else { meta.title.clone() });
@@ -3557,21 +3890,76 @@ pub fn apply_modpack_to_server(pack_id: &str, server_dir: &Path) -> Result<Apply
             }
         }
 
-        // 2. Also inspect the JAR itself (`fabric.mod.json` / `mods.toml` / known client-only IDs)
+        // 2. Inspect the JAR itself (`fabric.mod.json` / `quilt.mod.json` / `mods.toml` / known client-only IDs)
         let jar_info = inspect_jar_metadata(&path);
         if jar_info.is_client_only {
             skipped_names.push(if jar_info.name.is_empty() { name } else { jar_info.name });
             continue;
         }
 
-        std::fs::copy(&path, dst_mods.join(&name))
+        to_copy.push((name, path));
+    }
+
+    let allowed_lower: std::collections::HashSet<String> =
+        to_copy.iter().map(|(n, _)| n.to_lowercase()).collect();
+
+    // Always purge existing client-only mods first so we can report them cleanly
+    let pre_purge = purge_client_only_mods_in_dir(server_dir, Some(&record.mods));
+
+    // Optionally remove stale server JARs that no longer belong to this modpack
+    let mut replaced_stale = 0usize;
+    if clean_existing {
+        if let Ok(entries) = std::fs::read_dir(&dst_mods) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.to_lowercase().ends_with(".jar") && !allowed_lower.contains(&name.to_lowercase()) {
+                    if std::fs::remove_file(&p).is_ok() {
+                        replaced_stale += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut copied = 0usize;
+    for (name, path) in &to_copy {
+        std::fs::copy(path, dst_mods.join(name))
             .map_err(|e| format!("Could not copy {}: {}", name, e))?;
         copied += 1;
     }
+
+    // Final safety sweep: guarantee zero client-only mods remain in `<server_dir>/mods`
+    let post_purge = purge_client_only_mods_in_dir(server_dir, Some(&record.mods));
+    let mut removed_names = pre_purge.removed_names;
+    removed_names.extend(post_purge.removed_names);
+    let removed_client_only = pre_purge.removed_count + post_purge.removed_count;
+
+    // Record applied modpack marker on the server
+    let marker = serde_json::json!({
+        "packId": record.id,
+        "packName": record.name,
+        "minecraftVersion": record.minecraft_version,
+        "loader": record.loader,
+        "appliedAt": Local::now().to_rfc3339(),
+        "copied": copied,
+        "skippedClientOnly": skipped_names.len(),
+        "removedClientOnly": removed_client_only,
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&marker) {
+        let _ = std::fs::write(server_dir.join(".shulkersync-modpack.json"), bytes);
+    }
+
     Ok(ApplyModpackResult {
         copied,
         skipped_client_only: skipped_names.len(),
         skipped_names,
+        removed_client_only,
+        removed_names,
+        replaced_stale,
     })
 }
 
@@ -3751,5 +4139,117 @@ clientSideOnly=true
             25566,
         );
         assert!(oom.iter().any(|f| f.kind == "increase_ram"));
+    }
+
+    #[test]
+    fn inspect_jar_metadata_detects_fabric_client_only_entrypoints_without_environment() {
+        use std::io::Write;
+        let tmp_dir = std::env::temp_dir().join(format!("shulker-ep-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let jar_path = tmp_dir.join("hud-helper.jar");
+        {
+            let file = std::fs::File::create(&jar_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(
+                br#"{"id":"hudhelper","name":"HUD Helper","version":"1.0.0","entrypoints":{"client":["dev.example.HudClient"]},"mixins":["hudhelper.mixins.json"]}"#,
+            )
+            .unwrap();
+            zip.start_file("hudhelper.mixins.json", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(br#"{"client":["HudMixin"],"mixins":[]}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let info = inspect_jar_metadata(&jar_path);
+        assert!(info.is_client_only);
+        assert_eq!(info.server_side, "unsupported");
+
+        // Ensure purge removes client-only JAR and preserves server-safe JAR
+        let srv_mods = tmp_dir.join("mods");
+        std::fs::create_dir_all(&srv_mods).unwrap();
+        std::fs::copy(&jar_path, srv_mods.join("hud-helper.jar")).unwrap();
+        let common_jar = srv_mods.join("my-content-mod.jar");
+        {
+            let file = std::fs::File::create(&common_jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(
+                br#"{"id":"mycontent","name":"My Content Mod","version":"1.0.0","environment":"*","entrypoints":{"main":["dev.example.Main"]}}"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let purge = purge_client_only_mods_in_dir(&tmp_dir, None);
+        assert_eq!(purge.removed_count, 1);
+        assert!(!srv_mods.join("hud-helper.jar").exists());
+        assert!(srv_mods.join("my-content-mod.jar").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn apply_modpack_to_server_skips_and_purges_client_only_mods() {
+        use std::io::Write;
+        let tmp_dir = std::env::temp_dir().join(format!("shulker-apply-test-{}", Uuid::new_v4()));
+        let pack_dir = tmp_dir.join("pack");
+        let pack_mods = pack_dir.join("mods");
+        let server_dir = tmp_dir.join("server");
+        let server_mods = server_dir.join("mods");
+        std::fs::create_dir_all(&pack_mods).unwrap();
+        std::fs::create_dir_all(&server_mods).unwrap();
+
+        let write_jar = |path: &Path, fabric_json: &[u8]| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("fabric.mod.json", zip::write::FileOptions::default()).unwrap();
+            zip.write_all(fabric_json).unwrap();
+            zip.finish().unwrap();
+        };
+
+        write_jar(
+            &pack_mods.join("sodium-mc1.21.1.jar"),
+            br#"{"id":"sodium","name":"Sodium","version":"0.6.0","environment":"client"}"#,
+        );
+        write_jar(
+            &pack_mods.join("lithium-mc1.21.1.jar"),
+            br#"{"id":"lithium","name":"Lithium","version":"0.14.0","environment":"*"}"#,
+        );
+        // Existing client-only mod and stale mod already on server
+        write_jar(
+            &server_mods.join("iris-old.jar"),
+            br#"{"id":"iris","name":"Iris","version":"1.7.0","environment":"client"}"#,
+        );
+        write_jar(
+            &server_mods.join("stale-mod.jar"),
+            br#"{"id":"stalemod","name":"Stale Mod","version":"1.0.0","environment":"*"}"#,
+        );
+
+        let record = crate::ModpackFolderRecord {
+            id: "pack-test".to_string(),
+            name: "Test Pack".to_string(),
+            description: None,
+            minecraft_version: "1.21.1".to_string(),
+            loader: "fabric".to_string(),
+            loader_version: "0.16.9".to_string(),
+            path: pack_dir.to_string_lossy().into_owned(),
+            icon: None,
+            mods: Vec::new(),
+            linked_launcher: None,
+            created_at: Local::now(),
+        };
+
+        let res = apply_modpack_dir_to_server(&pack_dir, &record, &server_dir, true).unwrap();
+        assert_eq!(res.copied, 1);
+        assert_eq!(res.skipped_client_only, 1);
+        assert_eq!(res.removed_client_only, 1);
+        assert_eq!(res.replaced_stale, 1);
+        assert!(server_mods.join("lithium-mc1.21.1.jar").is_file());
+        assert!(!server_mods.join("sodium-mc1.21.1.jar").exists());
+        assert!(!server_mods.join("iris-old.jar").exists());
+        assert!(!server_mods.join("stale-mod.jar").exists());
+        assert!(server_dir.join(".shulkersync-modpack.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -19,6 +19,7 @@ import {
   HardDrive,
   Inbox,
   Layers,
+  Link2,
   Loader2,
   MoreVertical,
   Package,
@@ -33,12 +34,15 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Unlink,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { cn, formatBytes } from '../lib/utils';
 import { Button } from '../components/ui/Button';
 import { Input, Select, Switch, Textarea } from '../components/ui/Input';
@@ -57,9 +61,15 @@ import { useT } from '../lib/i18n';
 import { useGithubAccountStore, useServersStore } from '../lib/store';
 import {
   applyModpackToServer,
+  createModpackFromLauncher,
+  detectLauncherInstances,
   inferModSource,
+  linkModpackLauncher,
+  pullModpackFromLauncher,
   scanModpackMods,
   syncModpackCustomMods,
+  syncModpackToLauncher,
+  unlinkModpackLauncher,
   uploadCustomModpackMods,
   createModpackFolder,
   deleteModpack,
@@ -87,6 +97,7 @@ import {
   resolveManifestModsForDownload,
 } from '../lib/modpackManifest';
 import type {
+  DetectedLauncherInstance,
   ModrinthModSelection,
   ModpackFolderRecord,
   SharedModpackShare,
@@ -490,6 +501,464 @@ function ShareModpackModal({
 }
 
 // ========================================
+// MultiMC / Forks Link & Import Modals
+// ========================================
+
+function LinkLauncherModal({
+  pack,
+  isOpen,
+  onClose,
+  onLinked,
+}: {
+  pack: ModpackFolderRecord;
+  isOpen: boolean;
+  onClose: () => void;
+  onLinked: (updated: ModpackFolderRecord) => void;
+}) {
+  const [instances, setInstances] = useState<DetectedLauncherInstance[]>([]);
+  const [detecting, setDetecting] = useState(false);
+  const [selectedPath, setSelectedPath] = useState(pack.linkedLauncher?.instancePath ?? '');
+  const [autoSync, setAutoSync] = useState(pack.linkedLauncher?.autoSync ?? true);
+  const [syncConfigs, setSyncConfigs] = useState(pack.linkedLauncher?.syncConfigs ?? false);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const { addToast } = useToast();
+
+  const scan = useCallback(async () => {
+    if (!isTauri()) return;
+    setDetecting(true);
+    try {
+      const found = await detectLauncherInstances();
+      setInstances(found);
+    } catch {
+      setInstances([]);
+    } finally {
+      setDetecting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedPath(pack.linkedLauncher?.instancePath ?? '');
+      setAutoSync(pack.linkedLauncher?.autoSync ?? true);
+      setSyncConfigs(pack.linkedLauncher?.syncConfigs ?? false);
+      setErr(null);
+      void scan();
+    }
+  }, [isOpen, pack.linkedLauncher, scan]);
+
+  const handleBrowse = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Select MultiMC / Prism / PolyMC Instance Folder (or .minecraft / mods)',
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        setSelectedPath(picked.trim());
+        setErr(null);
+      }
+    } catch (cause) {
+      setErr(String(cause));
+    }
+  };
+
+  const handleSave = async () => {
+    const clean = selectedPath.trim();
+    if (!clean) {
+      setErr('Choose a detected instance or browse to a MultiMC / Prism folder.');
+      return;
+    }
+    setSaving(true);
+    setErr(null);
+    try {
+      const updated = await linkModpackLauncher({
+        packId: pack.id,
+        targetPath: clean,
+        autoSync,
+        syncConfigs,
+      });
+      onLinked(updated);
+      addToast({
+        type: 'success',
+        title: `Linked to ${updated.linkedLauncher?.launcher ?? 'Launcher'}`,
+        message: `Bound to "${updated.linkedLauncher?.instanceName ?? clean}".`,
+      });
+      onClose();
+    } catch (cause) {
+      setErr(String(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="Link MultiMC / Fork Instance"
+      size="lg"
+    >
+      <div className="space-y-4">
+        <p className="text-sm text-text-muted">
+          Bind <strong className="text-text-primary">{pack.name}</strong> to a{' '}
+          <strong className="text-text-primary">MultiMC, Prism Launcher, PolyMC, UltimMC, Fjord, ElyPrism</strong>{' '}
+          or compatible fork instance. You can select the instance folder, <code className="font-mono text-xs">.minecraft</code>, or <code className="font-mono text-xs">mods/</code> directly.
+        </p>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-xs uppercase tracking-wider text-text-muted">
+              Detected Instances ({instances.length})
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              leftIcon={<RefreshCw className={cn('h-3.5 w-3.5', detecting && 'animate-spin')} />}
+              onClick={() => void scan()}
+              disabled={detecting}
+            >
+              Rescan
+            </Button>
+          </div>
+
+          {detecting ? (
+            <div className="flex items-center gap-2 rounded-xl border border-border-primary bg-bg-tertiary/40 p-4 text-xs text-text-muted">
+              <Loader2 className="h-4 w-4 animate-spin text-accent-primary" />
+              Scanning MultiMC, Prism Launcher, PolyMC & fork folders…
+            </div>
+          ) : instances.length === 0 ? (
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/35 p-4 text-xs text-text-muted">
+              No instances auto-detected in standard folders. Click <strong>Browse Folder…</strong> below to pick any portable MultiMC / Prism instance.
+            </div>
+          ) : (
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+              {instances.map(inst => {
+                const isSelected = selectedPath.toLowerCase() === inst.instancePath.toLowerCase();
+                const isMatch =
+                  inst.minecraftVersion === pack.minecraftVersion &&
+                  inst.loader?.toLowerCase() === pack.loader.toLowerCase();
+                return (
+                  <button
+                    key={inst.instancePath}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPath(inst.instancePath);
+                      setErr(null);
+                    }}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                      isSelected
+                        ? 'border-accent-primary bg-accent-primary/10'
+                        : 'border-border-primary bg-bg-tertiary/40 hover:border-border-secondary hover:bg-bg-tertiary/70',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-semibold text-text-primary">
+                          {inst.instanceName}
+                        </span>
+                        <Badge variant="neutral" size="sm" className="font-mono text-[10px]">
+                          {inst.launcher}
+                        </Badge>
+                        {isMatch && (
+                          <Badge variant="success" size="sm" className="font-mono text-[9px]">
+                            EXACT MATCH
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate font-mono text-[11px] text-text-muted">
+                        {inst.loader ? inst.loader.toUpperCase() : 'UNKNOWN'} · MC {inst.minecraftVersion ?? '?'} · {inst.modCount} mod{inst.modCount === 1 ? '' : 's'}
+                      </p>
+                    </div>
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-accent-primary" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-end gap-2">
+          <div className="min-w-0 flex-1">
+            <Input
+              label="Instance Folder Path"
+              value={selectedPath}
+              onChange={e => {
+                setSelectedPath(e.target.value);
+                setErr(null);
+              }}
+              placeholder="C:\Users\...\PrismLauncher\instances\MyPack"
+            />
+          </div>
+          <Button
+            type="button"
+            variant="secondary"
+            leftIcon={<FolderOpen className="h-4 w-4" />}
+            onClick={() => void handleBrowse()}
+          >
+            Browse…
+          </Button>
+        </div>
+
+        <div className="space-y-2.5 rounded-xl border border-border-primary bg-bg-tertiary/35 p-3.5">
+          <Switch
+            checked={autoSync}
+            onChange={e => setAutoSync(e.target.checked)}
+            label="Auto-sync mods to launcher when modpack changes"
+            description="Automatically mirrors all mods (including client-only mods) to the linked instance when you add, remove, upload, or toggle mods."
+          />
+          <Switch
+            checked={syncConfigs}
+            onChange={e => setSyncConfigs(e.target.checked)}
+            label="Also sync config/ folder on push"
+            description="Copies files from this modpack’s config/ directory into the launcher’s config/ directory."
+          />
+        </div>
+
+        {err && (
+          <p role="alert" className="text-xs text-semantic-error">
+            {err}
+          </p>
+        )}
+
+        <Modal.Footer className="-mx-6 -mb-6 mt-2">
+          <Button variant="secondary" onClick={onClose} disabled={saving}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!selectedPath.trim() || saving}
+            leftIcon={<Link2 className="h-4 w-4" />}
+            onClick={() => void handleSave()}
+          >
+            Save Link
+          </Button>
+        </Modal.Footer>
+      </div>
+    </Modal>
+  );
+}
+
+function ImportLauncherModal({
+  isOpen,
+  onClose,
+  onImported,
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  onImported: (pack: ModpackFolderRecord, summary: string) => void;
+}) {
+  const [instances, setInstances] = useState<DetectedLauncherInstance[]>([]);
+  const [detecting, setDetecting] = useState(false);
+  const [selectedPath, setSelectedPath] = useState('');
+  const [customName, setCustomName] = useState('');
+  const [autoSync, setAutoSync] = useState(true);
+  const [importing, setImporting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const scan = useCallback(async () => {
+    if (!isTauri()) return;
+    setDetecting(true);
+    try {
+      setInstances(await detectLauncherInstances());
+    } catch {
+      setInstances([]);
+    } finally {
+      setDetecting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedPath('');
+      setCustomName('');
+      setAutoSync(true);
+      setErr(null);
+      void scan();
+    }
+  }, [isOpen, scan]);
+
+  const handleBrowse = async () => {
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Choose MultiMC / Prism / PolyMC Instance Folder',
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        setSelectedPath(picked.trim());
+        setErr(null);
+      }
+    } catch (cause) {
+      setErr(String(cause));
+    }
+  };
+
+  const handleImport = async () => {
+    const clean = selectedPath.trim();
+    if (!clean) {
+      setErr('Choose an instance folder to import.');
+      return;
+    }
+    setImporting(true);
+    setErr(null);
+    try {
+      const [created, syncRes] = await createModpackFromLauncher({
+        instancePath: clean,
+        customName: customName.trim() || null,
+        autoSync,
+      });
+      onImported(created, syncRes.message);
+      onClose();
+    } catch (cause) {
+      setErr(String(cause));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <Modal
+      isOpen={isOpen}
+      onClose={onClose}
+      title="Import from MultiMC / Prism / Fork"
+      size="lg"
+    >
+      <div className="space-y-4">
+        <p className="text-sm text-text-muted">
+          Create a new ShulkerSync modpack directly from an existing{' '}
+          <strong className="text-text-primary">MultiMC, Prism Launcher, PolyMC, UltimMC, Fjord</strong>{' '}
+          or compatible fork instance. Mods will be pulled and identified via Modrinth SHA-1 and linked for two-way sync.
+        </p>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-xs uppercase tracking-wider text-text-muted">
+              Detected Instances ({instances.length})
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              leftIcon={<RefreshCw className={cn('h-3.5 w-3.5', detecting && 'animate-spin')} />}
+              onClick={() => void scan()}
+              disabled={detecting}
+            >
+              Rescan
+            </Button>
+          </div>
+          {detecting ? (
+            <div className="flex items-center gap-2 rounded-xl border border-border-primary bg-bg-tertiary/40 p-4 text-xs text-text-muted">
+              <Loader2 className="h-4 w-4 animate-spin text-accent-primary" />
+              Scanning launcher instances…
+            </div>
+          ) : instances.length === 0 ? (
+            <div className="rounded-xl border border-border-primary bg-bg-tertiary/35 p-4 text-xs text-text-muted">
+              No instances found automatically. Use <strong>Browse…</strong> to select any portable instance folder.
+            </div>
+          ) : (
+            <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
+              {instances.map(inst => {
+                const isSelected = selectedPath.toLowerCase() === inst.instancePath.toLowerCase();
+                return (
+                  <button
+                    key={inst.instancePath}
+                    type="button"
+                    onClick={() => {
+                      setSelectedPath(inst.instancePath);
+                      setCustomName(inst.instanceName);
+                      setErr(null);
+                    }}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                      isSelected
+                        ? 'border-accent-primary bg-accent-primary/10'
+                        : 'border-border-primary bg-bg-tertiary/40 hover:border-border-secondary hover:bg-bg-tertiary/70',
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-semibold text-text-primary">
+                          {inst.instanceName}
+                        </span>
+                        <Badge variant="neutral" size="sm" className="font-mono text-[10px]">
+                          {inst.launcher}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 truncate font-mono text-[11px] text-text-muted">
+                        {inst.loader ? inst.loader.toUpperCase() : 'UNKNOWN'} · MC {inst.minecraftVersion ?? '?'} · {inst.modCount} mod{inst.modCount === 1 ? '' : 's'}
+                      </p>
+                    </div>
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-accent-primary" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-end gap-2">
+          <div className="min-w-0 flex-1">
+            <Input
+              label="Instance Folder Path"
+              value={selectedPath}
+              onChange={e => setSelectedPath(e.target.value)}
+              placeholder="C:\...\MultiMC\instances\MyInstance"
+            />
+          </div>
+          <Button
+            type="button"
+            variant="secondary"
+            leftIcon={<FolderOpen className="h-4 w-4" />}
+            onClick={() => void handleBrowse()}
+          >
+            Browse…
+          </Button>
+        </div>
+
+        <Input
+          label="Modpack Name (Optional)"
+          value={customName}
+          onChange={e => setCustomName(e.target.value)}
+          placeholder="Defaults to instance name"
+        />
+
+        <Switch
+          checked={autoSync}
+          onChange={e => setAutoSync(e.target.checked)}
+          label="Keep linked with Auto-sync enabled"
+          description="Changes made in ShulkerSync will automatically sync back to this instance."
+        />
+
+        {err && (
+          <p role="alert" className="text-xs text-semantic-error">
+            {err}
+          </p>
+        )}
+
+        <Modal.Footer className="-mx-6 -mb-6 mt-2">
+          <Button variant="secondary" onClick={onClose} disabled={importing}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            loading={importing}
+            disabled={!selectedPath.trim() || importing}
+            leftIcon={<Download className="h-4 w-4" />}
+            onClick={() => void handleImport()}
+          >
+            {importing ? 'Importing & identifying…' : 'Import & Link'}
+          </Button>
+        </Modal.Footer>
+      </div>
+    </Modal>
+  );
+}
+
+// ========================================
 // Modpacks Overview Page
 // ========================================
 
@@ -520,6 +989,7 @@ export function ModpacksPage() {
   const [configuringPack, setConfiguringPack] = useState<ModpackFolderRecord | null>(null);
   const [sharingPack, setSharingPack] = useState<ModpackFolderRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ModpackFolderRecord | null>(null);
+  const [importLauncherOpen, setImportLauncherOpen] = useState(false);
   const [incomingShares, setIncomingShares] = useState<SharedModpackShare[]>([]);
   const [loadingIncoming, setLoadingIncoming] = useState(false);
   const [respondingShareId, setRespondingShareId] = useState<string | null>(null);
@@ -970,6 +1440,15 @@ export function ModpacksPage() {
             type="button"
             variant="secondary"
             size="sm"
+            leftIcon={<Link2 className="h-3.5 w-3.5" />}
+            onClick={() => setImportLauncherOpen(true)}
+          >
+            From MultiMC / Prism
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
             disabled={importing}
             leftIcon={
               importing ? (
@@ -1374,6 +1853,12 @@ export function ModpacksPage() {
                             <Badge variant="primary" size="sm" className="font-mono text-[11px]">
                               <RollingNumber value={pack.mods.length} suffix=" mods" />
                             </Badge>
+                            {pack.linkedLauncher && (
+                              <Badge variant="success" size="sm" className="font-mono text-[10px]">
+                                <Link2 className="mr-1 inline h-2.5 w-2.5" />
+                                {pack.linkedLauncher.launcher}
+                              </Badge>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1521,6 +2006,20 @@ export function ModpacksPage() {
 
       <ShareModpackModal pack={sharingPack} onClose={() => setSharingPack(null)} />
 
+      <ImportLauncherModal
+        isOpen={importLauncherOpen}
+        onClose={() => setImportLauncherOpen(false)}
+        onImported={(created, summary) => {
+          setPacks(prev => [created, ...prev]);
+          addToast({
+            type: 'success',
+            title: `Imported "${created.name}"`,
+            message: summary,
+          });
+          navigate(`/modpacks/${encodeURIComponent(created.id)}`);
+        }}
+      />
+
       <ConfirmDialog
         isOpen={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
@@ -1568,7 +2067,10 @@ export function ModpackDetailPage() {
   const [installingAllDeps, setInstallingAllDeps] = useState(false);
   const [applyModalOpen, setApplyModalOpen] = useState(false);
   const [targetServerId, setTargetServerId] = useState('');
+  const [cleanExistingServerMods, setCleanExistingServerMods] = useState(true);
   const [applyingToServer, setApplyingToServer] = useState(false);
+  const [linkLauncherOpen, setLinkLauncherOpen] = useState(false);
+  const [launcherSyncing, setLauncherSyncing] = useState<'push' | 'pull' | null>(null);
   const [uploadingCustomMods, setUploadingCustomMods] = useState(false);
   const [scanningMods, setScanningMods] = useState(false);
   const customModInputRef = useRef<HTMLInputElement | null>(null);
@@ -2357,20 +2859,106 @@ export function ModpackDetailPage() {
     }
   };
 
+  const handlePushToLauncher = async () => {
+    if (!pack) return;
+    setLauncherSyncing('push');
+    try {
+      const [updated, res] = await syncModpackToLauncher(pack.id);
+      setPack(updated);
+      addToast({ type: 'success', title: 'Pushed to Launcher', message: res.message });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Push to launcher failed', message: String(cause) });
+    } finally {
+      setLauncherSyncing(null);
+    }
+  };
+
+  const handlePullFromLauncher = async () => {
+    if (!pack) return;
+    setLauncherSyncing('pull');
+    try {
+      const [updated, res] = await pullModpackFromLauncher(pack.id);
+      setPack(updated);
+      setSelectedMods(
+        updated.mods.map(m => ({
+          projectId: m.projectId,
+          title: m.title,
+          versionId: m.versionId,
+          versionNumber: m.versionNumber,
+          fileName: m.fileName,
+          url: m.url || '',
+          size: m.size,
+          clientSide: m.clientSide || 'optional',
+          serverSide: m.serverSide || 'optional',
+          loader: (m.loader || updated.loader) as ServerType,
+        })),
+      );
+      await refreshDiskMods(updated.id);
+      addToast({ type: 'success', title: 'Pulled from Launcher', message: res.message });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Pull from launcher failed', message: String(cause) });
+    } finally {
+      setLauncherSyncing(null);
+    }
+  };
+
+  const handleToggleAutoSyncLauncher = async (enabled: boolean) => {
+    if (!pack?.linkedLauncher) return;
+    try {
+      const updated = await linkModpackLauncher({
+        packId: pack.id,
+        targetPath: pack.linkedLauncher.instancePath,
+        launcherOverride: pack.linkedLauncher.launcher,
+        autoSync: enabled,
+        syncConfigs: pack.linkedLauncher.syncConfigs,
+      });
+      setPack(updated);
+      addToast({
+        type: 'info',
+        title: enabled ? 'Launcher auto-sync enabled' : 'Launcher auto-sync paused',
+      });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not update auto-sync', message: String(cause) });
+    }
+  };
+
+  const handleUnlinkLauncher = async () => {
+    if (!pack) return;
+    try {
+      const updated = await unlinkModpackLauncher(pack.id);
+      setPack(updated);
+      addToast({ type: 'info', title: 'Launcher unlinked', message: pack.name });
+    } catch (cause) {
+      addToast({ type: 'error', title: 'Could not unlink launcher', message: String(cause) });
+    }
+  };
+
   const handleApplyToServer = async () => {
     if (!targetServerId) return;
     setApplyingToServer(true);
     try {
-      const res = await applyModpackToServer(pack.id, targetServerId);
+      const res = await applyModpackToServer(pack.id, targetServerId, cleanExistingServerMods);
       const srv = serversMap[targetServerId];
-      const skippedNote =
-        res.skippedClientOnly > 0
-          ? ` Skipped ${res.skippedClientOnly} client-only mod${res.skippedClientOnly === 1 ? '' : 's'} (${res.skippedNames.slice(0, 4).join(', ')}${res.skippedNames.length > 4 ? '…' : ''}).`
-          : '';
+      const parts = [
+        `Copied ${res.copied} server-compatible mod${res.copied === 1 ? '' : 's'}.`,
+      ];
+      if (res.skippedClientOnly > 0) {
+        parts.push(
+          `Skipped ${res.skippedClientOnly} client-only (${res.skippedNames.slice(0, 4).join(', ')}${res.skippedNames.length > 4 ? '…' : ''}).`,
+        );
+      }
+      if ((res.removedClientOnly ?? 0) > 0) {
+        parts.push(
+          `Deleted ${res.removedClientOnly} existing client-only mod${res.removedClientOnly === 1 ? '' : 's'} from server.`,
+        );
+      }
+      if ((res.replacedStale ?? 0) > 0) {
+        parts.push(`Cleaned ${res.replacedStale} stale mod${res.replacedStale === 1 ? '' : 's'}.`);
+      }
       addToast({
         type: 'success',
         title: `Applied "${pack.name}" to ${srv?.name ?? 'server'}`,
-        message: `Copied ${res.copied} server-compatible mod${res.copied === 1 ? '' : 's'}.${skippedNote}`,
+        message: parts.join(' '),
       });
       setApplyModalOpen(false);
     } catch (cause) {
@@ -2623,6 +3211,119 @@ export function ModpackDetailPage() {
           />
         </div>
       </header>
+
+      {/* MultiMC / Prism / PolyMC / Fork Binding Panel */}
+      <InteractiveGlassCard padding="md" tiltDegree={1.2}>
+        {pack.linkedLauncher ? (
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Link2 className="h-4 w-4 shrink-0 text-semantic-success" />
+                <span className="text-sm font-semibold text-text-primary">
+                  {pack.linkedLauncher.instanceName}
+                </span>
+                <Badge variant="success" size="sm" className="font-mono text-[10px]">
+                  {pack.linkedLauncher.launcher}
+                </Badge>
+                {pack.linkedLauncher.lastSyncedAt && (
+                  <span className="font-mono text-[10px] text-text-muted">
+                    synced {new Date(pack.linkedLauncher.lastSyncedAt).toLocaleTimeString()}
+                  </span>
+                )}
+              </div>
+              <p
+                className="truncate font-mono text-[11px] text-text-muted"
+                title={pack.linkedLauncher.modsDir}
+              >
+                {pack.linkedLauncher.modsDir}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="mr-1">
+                <Switch
+                  checked={pack.linkedLauncher.autoSync}
+                  onChange={e => void handleToggleAutoSyncLauncher(e.target.checked)}
+                  label="Auto-sync"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                loading={launcherSyncing === 'push'}
+                disabled={launcherSyncing !== null}
+                leftIcon={<Upload className="h-3.5 w-3.5" />}
+                onClick={() => void handlePushToLauncher()}
+              >
+                Push to Launcher
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                loading={launcherSyncing === 'pull'}
+                disabled={launcherSyncing !== null}
+                leftIcon={<Download className="h-3.5 w-3.5" />}
+                onClick={() => void handlePullFromLauncher()}
+              >
+                Pull from Launcher
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                title="Open instance folder"
+                onClick={() => void openLocalFolder(pack.linkedLauncher!.instancePath)}
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setLinkLauncherOpen(true)}
+              >
+                Change
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                title="Unlink launcher instance"
+                onClick={() => void handleUnlinkLauncher()}
+              >
+                <Unlink className="h-3.5 w-3.5 text-text-muted hover:text-semantic-error" />
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border-primary bg-bg-tertiary/60">
+                <Link2 className="h-4 w-4 text-text-secondary" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-text-primary">
+                  Link to MultiMC / Prism / PolyMC / Fork
+                </p>
+                <p className="text-xs text-text-muted">
+                  Sync all mods (including client-only) to your launcher instance — servers automatically strip client-only mods.
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              leftIcon={<Link2 className="h-3.5 w-3.5" />}
+              onClick={() => setLinkLauncherOpen(true)}
+            >
+              Link Instance
+            </Button>
+          </div>
+        )}
+      </InteractiveGlassCard>
 
       {/* Modpack Telemetry & Quick Info Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -2946,6 +3647,14 @@ export function ModpackDetailPage() {
                               OFF
                             </Badge>
                           )}
+                          {mod.serverSide === 'unsupported' && (
+                            <span
+                              title="Client-only mod — kept in MultiMC/Prism, automatically removed on server"
+                              className="inline-flex shrink-0 items-center rounded-md border border-violet-500/35 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-violet-300"
+                            >
+                              Client Only
+                            </span>
+                          )}
                           {vStatus?.state === 'up-to-date' && (
                             <Badge variant="success" size="sm" className="font-mono text-[9px]">
                               <CheckCircle2 className="mr-1 h-2.5 w-2.5 inline" />
@@ -3214,6 +3923,13 @@ export function ModpackDetailPage() {
 
       <ShareModpackModal pack={shareOpen ? pack : null} onClose={() => setShareOpen(false)} />
 
+      <LinkLauncherModal
+        pack={pack}
+        isOpen={linkLauncherOpen}
+        onClose={() => setLinkLauncherOpen(false)}
+        onLinked={updated => setPack(updated)}
+      />
+
       <Modal
         isOpen={applyModalOpen}
         onClose={() => setApplyModalOpen(false)}
@@ -3222,22 +3938,33 @@ export function ModpackDetailPage() {
       >
         <div className="space-y-4">
           <p className="text-sm text-text-muted">
-            Copies all <strong className="text-text-primary">{enabledCount}</strong> enabled mod JARs from this modpack directly into the selected server&apos;s <code className="font-mono text-xs">mods/</code> folder.
+            Copies server-compatible mod JARs from <strong className="text-text-primary">{enabledCount}</strong> enabled mods into the selected server&apos;s <code className="font-mono text-xs">mods/</code> folder.{' '}
+            <strong className="text-text-primary">Client-only mods are automatically skipped and removed from the server</strong> (while staying intact in your modpack and linked MultiMC / Prism instance).
           </p>
           {allServers.length === 0 ? (
             <p className="rounded-xl border border-border-primary bg-bg-tertiary/40 p-4 text-xs text-text-muted">
               No servers found yet. Create a server first, then apply this modpack to it.
             </p>
           ) : (
-            <Select
-              label="Target Server"
-              value={targetServerId}
-              onChange={e => setTargetServerId(e.target.value)}
-              options={allServers.map(s => ({
-                value: s.id,
-                label: `${s.name} (${s.type.toUpperCase()} · MC ${s.version})`,
-              }))}
-            />
+            <>
+              <Select
+                label="Target Server"
+                value={targetServerId}
+                onChange={e => setTargetServerId(e.target.value)}
+                options={allServers.map(s => ({
+                  value: s.id,
+                  label: `${s.name} (${s.type.toUpperCase()} · MC ${s.version})`,
+                }))}
+              />
+              <div className="rounded-xl border border-border-primary bg-bg-tertiary/35 p-3">
+                <Switch
+                  checked={cleanExistingServerMods}
+                  onChange={e => setCleanExistingServerMods(e.target.checked)}
+                  label="Clean stale mods on server"
+                  description="Removes server JARs that are no longer part of this modpack. Client-only mods are always deleted."
+                />
+              </div>
+            </>
           )}
           <Modal.Footer className="-mx-6 -mb-6 mt-2">
             <Button variant="secondary" onClick={() => setApplyModalOpen(false)} disabled={applyingToServer}>
@@ -3249,7 +3976,7 @@ export function ModpackDetailPage() {
               loading={applyingToServer}
               onClick={() => void handleApplyToServer()}
             >
-              Copy Mods to Server
+              Copy Server Mods
             </Button>
           </Modal.Footer>
         </div>

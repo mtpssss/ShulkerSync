@@ -89,6 +89,47 @@ export interface ModrinthModSelection {
   source?: ModSource;
 }
 
+export interface DetectedLauncherInstance {
+  launcher: string;
+  instanceName: string;
+  instancePath: string;
+  minecraftDir: string;
+  modsDir: string;
+  minecraftVersion?: string | null;
+  loader?: string | null;
+  loaderVersion?: string | null;
+  modCount: number;
+  hasMmcPack: boolean;
+}
+
+export interface LinkedLauncherInfo {
+  launcher: string;
+  instanceName: string;
+  instancePath: string;
+  minecraftDir: string;
+  modsDir: string;
+  autoSync: boolean;
+  syncConfigs: boolean;
+  lastSyncedAt?: string | null;
+}
+
+export interface LauncherSyncResult {
+  direction: 'push' | 'pull';
+  copied: number;
+  removed: number;
+  unchanged: number;
+  configsCopied: number;
+  totalMods: number;
+  modsDir: string;
+  message: string;
+}
+
+export interface ClientModPurgeResult {
+  removedCount: number;
+  removedNames: string[];
+  removedFiles: string[];
+}
+
 export interface ModpackFolderRecord {
   id: string;
   name: string;
@@ -111,6 +152,7 @@ export interface ModpackFolderRecord {
     loader?: string;
     source?: ModSource;
   }>;
+  linkedLauncher?: LinkedLauncherInfo | null;
   createdAt: string;
 }
 
@@ -269,10 +311,67 @@ export interface ApplyModpackResult {
   copied: number;
   skippedClientOnly: number;
   skippedNames: string[];
+  removedClientOnly?: number;
+  removedNames?: string[];
+  replacedStale?: number;
 }
 
-export const applyModpackToServer = (packId: string, serverId: string) =>
-  invoke<ApplyModpackResult>('apply_modpack_to_server_cmd', { packId, serverId });
+export const applyModpackToServer = (
+  packId: string,
+  serverId: string,
+  cleanExisting = true,
+) =>
+  invoke<ApplyModpackResult>('apply_modpack_to_server_cmd', {
+    packId,
+    serverId,
+    cleanExisting,
+  });
+
+export const cleanServerClientMods = (serverId: string) =>
+  invoke<ClientModPurgeResult>('clean_server_client_mods_cmd', { serverId });
+
+export const detectLauncherInstances = (extraRoots?: string[]) =>
+  invoke<DetectedLauncherInstance[]>('detect_launcher_instances_cmd', {
+    extraRoots: extraRoots ?? null,
+  });
+
+export const inspectLauncherInstance = (path: string) =>
+  invoke<DetectedLauncherInstance>('inspect_launcher_instance_cmd', { path });
+
+export const linkModpackLauncher = (params: {
+  packId: string;
+  targetPath: string;
+  launcherOverride?: string | null;
+  autoSync?: boolean;
+  syncConfigs?: boolean;
+}) =>
+  invoke<ModpackFolderRecord>('link_modpack_launcher_cmd', {
+    packId: params.packId,
+    targetPath: params.targetPath,
+    launcherOverride: params.launcherOverride ?? null,
+    autoSync: params.autoSync ?? true,
+    syncConfigs: params.syncConfigs ?? false,
+  });
+
+export const unlinkModpackLauncher = (packId: string) =>
+  invoke<ModpackFolderRecord>('unlink_modpack_launcher_cmd', { packId });
+
+export const syncModpackToLauncher = (packId: string) =>
+  invoke<[ModpackFolderRecord, LauncherSyncResult]>('sync_modpack_to_launcher_cmd', { packId });
+
+export const pullModpackFromLauncher = (packId: string) =>
+  invoke<[ModpackFolderRecord, LauncherSyncResult]>('pull_modpack_from_launcher_cmd', { packId });
+
+export const createModpackFromLauncher = (params: {
+  instancePath: string;
+  customName?: string | null;
+  autoSync?: boolean;
+}) =>
+  invoke<[ModpackFolderRecord, LauncherSyncResult]>('create_modpack_from_launcher_cmd', {
+    instancePath: params.instancePath,
+    customName: params.customName ?? null,
+    autoSync: params.autoSync ?? true,
+  });
 
 export interface CustomModUploadPayload {
   fileName: string;
